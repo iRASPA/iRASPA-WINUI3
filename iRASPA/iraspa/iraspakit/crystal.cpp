@@ -1911,7 +1911,7 @@ double Crystal::computeVoidFractionAccelerated() const noexcept(false)
   double sumBoltzmannWeight = 0.0;
   for(const float &value: gridData)
   {
-    sumBoltzmannWeight += exp(-(1.0/298.0) * value);  // K_B  chosen as 1.0 (energy units are Kelvin)
+    sumBoltzmannWeight += exp(std::min(-(1.0/298.0) * double(value), 700.0));  // K_B  chosen as 1.0 (energy units are Kelvin)
   }
   return (double)sumBoltzmannWeight/(double)(size.x*size.y*size.z);
 }
@@ -2001,7 +2001,7 @@ double Crystal::computeVoidFraction() const noexcept
   double sumBoltzmannWeight = 0.0;
   for(const float &value: gridData)
   {
-    sumBoltzmannWeight += exp(-(1.0/298.0) * value);  // K_B  chosen as 1.0 (energy units are Kelvin)
+    sumBoltzmannWeight += exp(std::min(-(1.0/298.0) * double(value), 700.0));  // K_B  chosen as 1.0 (energy units are Kelvin)
   }
   return (double)sumBoltzmannWeight/(double)(size.x*size.y*size.z);
 }

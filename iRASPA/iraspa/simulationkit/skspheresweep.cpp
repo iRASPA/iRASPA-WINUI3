@@ -122,9 +122,13 @@ SKSweepFrameAxes SKSweepFrame(const std::vector<double3> &axes)
 bool SKDiscWithinDisc(double cosineBetweenAxes, double cosineInner, double sineInner, double cosineOuter,
                       double sineOuter)
 {
+  // Equal caps are the case the comparison has to allow rounding for. Both sides are then one, each
+  // with a few units of the last place of its own, and without the allowance each of the two can look
+  // to be sticking out of the other (raspa3 daa465bb).
+  constexpr double roundingAllowance = 1.0e-15;
   if (cosineOuter > cosineInner)
     return false;
-  return cosineBetweenAxes >= cosineOuter * cosineInner + sineOuter * sineInner;
+  return cosineBetweenAxes + roundingAllowance >= cosineOuter * cosineInner + sineOuter * sineInner;
 }
 
 std::optional<SKSweepCircle> SKMakeSweepCircle(const double3 &axis, double cosineHalfAngle)

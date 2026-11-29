@@ -298,8 +298,16 @@ SKVoronoi::SKVoronoi(const double3x3 &unitCell, const std::vector<double3> &frac
   _cartesianPositions.reserve(fractionalPositions.size());
   for (const double3 &position : fractionalPositions)
   {
-    const double3 fractional(position.x - std::floor(position.x), position.y - std::floor(position.y),
-                             position.z - std::floor(position.z));
+    double3 fractional(position.x - std::floor(position.x), position.y - std::floor(position.y),
+                       position.z - std::floor(position.z));
+    // v - floor(v) rounds to 1.0 for tiny negative components (e.g. -5e-17); that is mapped to 0.0 to stay
+    // in [0, 1)
+    if (fractional.x >= 1.0)
+      fractional.x = 0.0;
+    if (fractional.y >= 1.0)
+      fractional.y = 0.0;
+    if (fractional.z >= 1.0)
+      fractional.z = 0.0;
     _positions.push_back(fractional);
     _cartesianPositions.push_back(_unitCell * fractional);
   }

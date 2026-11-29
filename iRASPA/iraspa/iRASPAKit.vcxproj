@@ -1223,6 +1223,7 @@
     <ClInclude Include="simulationkit\directx12\skcomputewellfield.h" />
     <ClInclude Include="simulationkit\skwellsurface.h" />
     <ClInclude Include="simulationkit\skspheresweep.h" />
+    <ClInclude Include="simulationkit\skblockingpocket.h" />
     <ClInclude Include="simulationkit\skgeometricsurface.h" />
     <ClInclude Include="simulationkit\skvoronoi.h" />
     <ClInclude Include="simulationkit\skapolloniusdiagram.h" />

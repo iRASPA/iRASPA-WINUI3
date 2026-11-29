@@ -22,6 +22,7 @@
 #pragma once
 
 #include <unordered_set>
+#include <tuple>
 #include <vector>
 #include "skseitzintegermatrix.h"
 #include "skdefinitions.h"
@@ -38,6 +39,6 @@ struct SKIntegerSymmetryOperationSet
   inline size_t size() {return operations.size();}
   SKIntegerSymmetryOperationSet fullSeitzMatrices();
 
-  std::vector<std::tuple<double3, int, double>> symmetrize(double3x3 lattice, std::vector<std::tuple<double3, int, double>> atoms, double symmetryPrecision);
-  std::vector<std::tuple<double3, int, double>> asymmetricAtoms(int HallNumber, std::vector<std::tuple<double3, int, double>> &atoms, double3x3 lattice, bool allowPartialOccupancies, double symmetryPrecision);
+  std::vector<std::tuple<double3, int, double>> symmetrize(double3x3 lattice, const std::vector<std::tuple<double3, int, double>> &atoms, double symmetryPrecision);
+  std::vector<std::tuple<double3, int, double>> asymmetricAtoms(int HallNumber, const std::vector<std::tuple<double3, int, double>> &atoms, double3x3 lattice, bool allowPartialOccupancies, double symmetryPrecision);
 };

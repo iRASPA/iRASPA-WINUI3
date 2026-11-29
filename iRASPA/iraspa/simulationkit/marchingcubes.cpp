@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <float.h>
 #include <cmath>
+#include <algorithm>
 #include <limits>
 #include <iostream>
 #include "marchingcubes.h"
@@ -54,6 +55,13 @@ MarchingCubes::MarchingCubes( const int size_x /*= -1*/, const int size_y /*= -1
 void MarchingCubes::run( real iso )
 //-----------------------------------------------------------------------------
 {
+  // start from an empty mesh and edge caches, so that a second run does not append to the first
+  _vertices.clear();
+  _gradients.clear();
+  _triangles.clear();
+  std::fill(_x_verts.begin(), _x_verts.end(), -1);
+  std::fill(_y_verts.begin(), _y_verts.end(), -1);
+  std::fill(_z_verts.begin(), _z_verts.end(), -1);
 
   compute_intersection_points( iso ) ;
 
@@ -72,6 +80,8 @@ void MarchingCubes::run( real iso )
             if( cube[p] > 0 ) _lut_entry += 1 << p ;
     }
 
+    // a voxel wholly inside or wholly outside the surface draws nothing (the case tables are empty for it)
+    if( _lut_entry == 0 || _lut_entry == 255 ) continue ;
     process_cube(cube) ;
   }
 
@@ -85,10 +95,13 @@ void MarchingCubes::run( real iso )
 void MarchingCubes::init_temps()
 //-----------------------------------------------------------------------------
 {
-    _data.resize(_size_x * _size_y * _size_z);
-    _x_verts.resize(_size_x * _size_y * _size_z);
-    _y_verts.resize(_size_x * _size_y * _size_z);
-    _z_verts.resize(_size_x * _size_y * _size_z);
+    // the product is formed in std::size_t: in int it overflows from about 1290^3 grid points on
+    const std::size_t numberOfGridPoints = static_cast<std::size_t>(_size_x) * static_cast<std::size_t>(_size_y) *
+                                           static_cast<std::size_t>(_size_z);
+    _data.resize(numberOfGridPoints);
+    _x_verts.resize(numberOfGridPoints);
+    _y_verts.resize(numberOfGridPoints);
+    _z_verts.resize(numberOfGridPoints);
 
     memset( _x_verts.data(), -1, _x_verts.size() * sizeof( int ) ) ;
   memset( _y_verts.data(), -1, _y_verts.size() * sizeof( int ) ) ;
@@ -214,7 +227,9 @@ bool MarchingCubes::test_interior( schar s, float *cube )
     b =  cube[2] * ( cube[4] - cube[0] ) + cube[0] * ( cube[6] - cube[2] )
              - cube[1] * ( cube[7] - cube[3] ) - cube[3] * ( cube[5] - cube[1] ) ;
     t = - b / (2*a) ;
-    if( t<0 || t>1 ) return s>0 ;
+    // a == 0: the quadratic has no interior extremum (t is infinite, or NaN when b == 0 too, which would make
+    // At..Dt NaN and skip every comparison below); the components are then not connected through the interior
+    if( a == 0 || t<0 || t>1 ) return s>0 ;
 
     At = cube[0] + ( cube[4] - cube[0] ) * t ;
     Bt = cube[3] + ( cube[7] - cube[3] ) * t ;
@@ -737,6 +752,16 @@ void MarchingCubes::add_triangle( const char* trig, char n, int v12 ) {
 real MarchingCubes::get_x_grad( const int i, const int j, const int k ) const
 //-----------------------------------------------------------------------------
 {
+  // a single plane has no neighbour to difference with (and a periodic one would have period zero)
+  if( _size_x < 2 ) return 0.0f ;
+  if( _periodic )
+  {
+    // The last plane repeats the first, so the period is one less than the size and both ends read round.
+    const int period = _size_x - 1 ;
+    const int before = (i - 1 + period) % period ;
+    const int after = (i + 1) % period ;
+    return ( get_data(int3{after, j, k}) - get_data(int3{before, j, k}) ) / 2 ;
+  }
   if(i > 0) {
         if(i < _size_x - 1 ) {
             return ( get_data(int3{i+1, j, k}) - get_data(int3{i-1, j, k })) / 2 ;
@@ -754,6 +779,16 @@ real MarchingCubes::get_x_grad( const int i, const int j, const int k ) const
 real MarchingCubes::get_y_grad( const int i, const int j, const int k ) const
 //-----------------------------------------------------------------------------
 {
+  // a single plane has no neighbour to difference with (and a periodic one would have period zero)
+  if( _size_y < 2 ) return 0.0f ;
+  if( _periodic )
+  {
+    // The last plane repeats the first, so the period is one less than the size and both ends read round.
+    const int period = _size_y - 1 ;
+    const int before = (j - 1 + period) % period ;
+    const int after = (j + 1) % period ;
+    return ( get_data(int3{i, after, k}) - get_data(int3{i, before, k}) ) / 2 ;
+  }
   if(j > 0) {
         if (j < _size_y - 1) {
             return ( get_data(int3{i, j+1, k}) - get_data(int3{i, j-1, k}) ) / 2 ;
@@ -771,6 +806,16 @@ real MarchingCubes::get_y_grad( const int i, const int j, const int k ) const
 real MarchingCubes::get_z_grad( const int i, const int j, const int k ) const
 //-----------------------------------------------------------------------------
 {
+  // a single plane has no neighbour to difference with (and a periodic one would have period zero)
+  if( _size_z < 2 ) return 0.0f ;
+  if( _periodic )
+  {
+    // The last plane repeats the first, so the period is one less than the size and both ends read round.
+    const int period = _size_z - 1 ;
+    const int before = (k - 1 + period) % period ;
+    const int after = (k + 1) % period ;
+    return ( get_data(int3{i, j, after}) - get_data(int3{i, j, before}) ) / 2 ;
+  }
   if(k > 0) {
         if(k < _size_z - 1) {
       return ( get_data(int3{i, j, k+1}) - get_data(int3{i, j, k-1}) ) / 2 ;
@@ -824,7 +869,8 @@ int MarchingCubes::add_vertex(const int3 &grid_coord, const int3 &dir, int corne
     float n_z = n.z;
 
     _vertices.push_back(Vertex{pos_x, pos_y, pos_z, n_x, n_y, n_z});
-    return _vertices.size() - 1;
+    _gradients.push_back(std::array<real, 3>{static_cast<real>(nx), static_cast<real>(ny), static_cast<real>(nz)});
+    return static_cast<int>(_vertices.size() - 1);
 }
 
 int MarchingCubes::add_c_vertex()
@@ -834,7 +880,12 @@ int MarchingCubes::add_c_vertex()
   auto pos = double3(0,0,0);
   auto n = double3(0,0,0);
 
-  // Computes the average of the intersection points of the cube
+  // Computes the average of the intersection points of the cube, and of the field's gradient at them. It is the
+  // gradients that are averaged and not the normals made of them: the gradient is close to linear across a cube, so
+  // the mean of it over the edges is the gradient at the mean of the points, which is what the normal there is.
+  // A mean of unit normals gives the edge where the field is nearly flat the same say as the one where it is
+  // steep, and since the lengths are taken per grid step it also changes with the shape of the voxel. The GPU
+  // extractor averages the gradients, and the two have to agree.
     // x-face
     for(auto t : {0, 1}) {
         for(auto s : {0, 1}) {
@@ -842,8 +893,9 @@ int MarchingCubes::add_c_vertex()
             if( vid != -1 ) {
                 ++u ;
                 const Vertex &v = _vertices[vid];
+                const std::array<real, 3> &g = _gradients[vid];
                 pos += double3{v.x, v.y, v.z};
-                n += double3{v.nx, v.ny, v.nz};
+                n += double3{g[0], g[1], g[2]};
             }
         }
     }
@@ -855,8 +907,9 @@ int MarchingCubes::add_c_vertex()
             if( vid != -1 ) {
                 ++u ;
                 const Vertex &v = _vertices[vid];
+                const std::array<real, 3> &g = _gradients[vid];
                 pos += double3{v.x, v.y, v.z};
-                n += double3{v.nx, v.ny, v.nz};
+                n += double3{g[0], g[1], g[2]};
             }
         }
     }
@@ -868,16 +921,27 @@ int MarchingCubes::add_c_vertex()
             if( vid != -1 ) {
                 ++u ;
                 const Vertex &v = _vertices[vid];
+                const std::array<real, 3> &g = _gradients[vid];
                 pos += double3{v.x, v.y, v.z};
-                n += double3{v.nx, v.ny, v.nz};
+                n += double3{g[0], g[1], g[2]};
             }
         }
     }
 
+    if( u == 0.f )
+    {
+        // no edge of the cube carries an intersection point, which a case that needs a centre vertex does not
+        // produce; guard the division and place the vertex at the cube's centre with a zero gradient
+        pos = double3(_i + 0.5, _j + 0.5, _k + 0.5);
+        u = 1.f;
+    }
     pos.x *= 1.0f/u;
     pos.y *= 1.0f/u;
     pos.z *= 1.0f/u;
-    //n = arma::normalise(n);
+    n.x *= 1.0f/u;
+    n.y *= 1.0f/u;
+    n.z *= 1.0f/u;
+    const std::array<real, 3> gradient{static_cast<real>(n.x), static_cast<real>(n.y), static_cast<real>(n.z)};
     n = n.normalise();
 
     float pos_x = pos.x;
@@ -889,6 +953,7 @@ int MarchingCubes::add_c_vertex()
     float n_z = n.z;
 
     _vertices.push_back(Vertex{pos_x, pos_y, pos_z, n_x, n_y, n_z});
-  return _vertices.size() - 1;
+    _gradients.push_back(gradient);
+  return static_cast<int>(_vertices.size() - 1);
 }
 //_____________________________________________________________________________

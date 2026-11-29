@@ -11,7 +11,10 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -22,15 +25,26 @@ namespace
 {
 constexpr double kPi = 3.14159265358979323846;
 
+// v - floor(v) rounds to 1.0 for tiny negative components (e.g. -5e-17); that is mapped to 0.0 to stay in [0, 1)
 double3 skFract(const double3 &p)
 {
-  return double3(p.x - std::floor(p.x), p.y - std::floor(p.y), p.z - std::floor(p.z));
+  double3 s(p.x - std::floor(p.x), p.y - std::floor(p.y), p.z - std::floor(p.z));
+  if (s.x >= 1.0)
+    s.x = 0.0;
+  if (s.y >= 1.0)
+    s.y = 0.0;
+  if (s.z >= 1.0)
+    s.z = 0.0;
+  return s;
 }
 
-template <typename T>
-T skTripleGet(const std::array<T, 3> &values, int i)
+// a zero vector stays zero instead of becoming NaN
+double3 skNormalize(const double3 &v)
 {
-  return values[static_cast<size_t>(i)];
+  const double length = std::sqrt((v.x * v.x) + (v.y * v.y) + (v.z * v.z));
+  if (length == 0.0)
+    return v;
+  return double3(v.x / length, v.y / length, v.z / length);
 }
 
 bool skSiteImageLess(const std::pair<int, int3> &lhs, const std::pair<int, int3> &rhs)
@@ -79,17 +93,6 @@ int skFindParent(std::vector<int> &parent, int node)
   {
     parent[static_cast<size_t>(current)] = parent[static_cast<size_t>(parent[static_cast<size_t>(current)])];
     current = parent[static_cast<size_t>(current)];
-  }
-  return current;
-}
-
-int skFindMapParent(std::unordered_map<int, int> &parent, int node)
-{
-  int current = node;
-  while (parent[current] != current)
-  {
-    parent[current] = parent[parent[current]];
-    current = parent[current];
   }
   return current;
 }
@@ -198,6 +201,14 @@ std::vector<int> skCoincidentGroups(double3x3 unitCell, double3x3 inverseCell,
                                     const double3 &perpendicularWidths, const std::vector<double3> &positions,
                                     double tolerance)
 {
+  // no positive tolerance: nothing coincides, and the bucket width below would divide by it
+  if (!(tolerance > 0.0))
+  {
+    std::vector<int> alone(positions.size());
+    std::iota(alone.begin(), alone.end(), 0);
+    return alone;
+  }
+
   const int32_t mostDivisions = 1 << 20;
   auto divisionsAlong = [&](double width) -> int32_t {
     const double raw = std::min(width / tolerance, 1.0e9);
@@ -214,18 +225,21 @@ std::vector<int> skCoincidentGroups(double3x3 unitCell, double3x3 inverseCell,
   };
 
   std::unordered_map<int3, std::vector<int>, Int3Hash> occupants;
-  std::vector<int> group(positions.size(), 0);
+  // Coincidence is transitive: a vertex within tolerance of two earlier copies that are slightly further apart
+  // than the tolerance from each other joins them into one group. Every match is united (union-find), not only
+  // the first, which used to leave such copies in separate groups.
+  std::vector<int> parent(positions.size(), 0);
+  for (size_t p = 0; p < positions.size(); ++p)
+    parent[p] = static_cast<int>(p);
   for (size_t p = 0; p < positions.size(); ++p)
   {
-    group[p] = static_cast<int>(p);
     const int3 own = cellOf(positions[p]);
 
-    bool found = false;
-    for (int32_t ox = -1; ox <= 1 && !found; ++ox)
+    for (int32_t ox = -1; ox <= 1; ++ox)
     {
-      for (int32_t oy = -1; oy <= 1 && !found; ++oy)
+      for (int32_t oy = -1; oy <= 1; ++oy)
       {
-        for (int32_t oz = -1; oz <= 1 && !found; ++oz)
+        for (int32_t oz = -1; oz <= 1; ++oz)
         {
           const int3 neighbour(((own.x + ox + divisions.x) % divisions.x),
                                ((own.y + oy + divisions.y) % divisions.y),
@@ -240,9 +254,10 @@ std::vector<int> skCoincidentGroups(double3x3 unitCell, double3x3 inverseCell,
                             delta.z - std::round(delta.z));
             if ((unitCell * delta).length() < tolerance)
             {
-              group[p] = other;
-              found = true;
-              break;
+              const int left = skFindParent(parent, static_cast<int>(p));
+              const int right = skFindParent(parent, other);
+              if (left != right)
+                parent[static_cast<size_t>(left)] = right;
             }
           }
         }
@@ -250,11 +265,96 @@ std::vector<int> skCoincidentGroups(double3x3 unitCell, double3x3 inverseCell,
     }
     occupants[own].push_back(static_cast<int>(p));
   }
+
+  // the representative of each vertex's group (a vertex alone in its group is its own)
+  std::vector<int> group(positions.size(), 0);
+  for (size_t p = 0; p < positions.size(); ++p)
+    group[p] = skFindParent(parent, static_cast<int>(p));
   return group;
 }
 
+// Whether site m, tangent where sites i, j and k are, lies on their curve all along it. The curve is what the two
+// equations of the trisector cut out, and every one of them is a row (c_m - c_i, r_m - r_i, K_m - K_i). A site
+// tangent at a point of the curve has its K settled by its other two entries, so it adds no equation exactly when
+// its first two entries are a combination of those of the two others in the triple.
+bool skOnCurveOf(const std::vector<double3> &centres, const std::vector<double> &radii, int i, int j, int k, int m)
+{
+  const double sameCurveTolerance = 1.0e-9;
+  using Row = std::array<double, 4>;
+  auto row = [&](int site) -> Row {
+    const double3 offset = centres[static_cast<size_t>(site)] - centres[static_cast<size_t>(i)];
+    return Row{{offset.x, offset.y, offset.z, radii[static_cast<size_t>(site)] - radii[static_cast<size_t>(i)]}};
+  };
+  auto inner = [](const Row &lhs, const Row &rhs) -> double {
+    return lhs[0] * rhs[0] + lhs[1] * rhs[1] + lhs[2] * rhs[2] + lhs[3] * rhs[3];
+  };
+  // Gram-Schmidt. A zero row (a site coinciding with site i) has no direction to remove along; the division by its
+  // norm gave 0/0.
+  auto remove = [&](Row &from, const Row &along) {
+    const double norm = inner(along, along);
+    if (norm == 0.0)
+      return;
+    const double share = inner(from, along) / norm;
+    for (size_t c = 0; c < 4; ++c)
+      from[c] -= share * along[c];
+  };
+
+  const Row first = row(j);
+  Row second = row(k);
+  Row candidate = row(m);
+  const double size = inner(candidate, candidate);
+  const double secondSize = inner(second, second);
+  remove(second, first);
+  // a second row that is a multiple of the first (three sites in line with radii changing linearly) leaves only
+  // round-off, along which the candidate would be divided by nearly nothing: the rows then span one direction and
+  // the candidate is tested against that
+  if (inner(second, second) <= sameCurveTolerance * sameCurveTolerance * secondSize)
+    second = Row{{0.0, 0.0, 0.0, 0.0}};
+  remove(candidate, first);
+  remove(candidate, second);
+  return inner(candidate, candidate) <= sameCurveTolerance * sameCurveTolerance * size;
+}
+
+// The sites on one curve in cyclic order round its direction, from their unit directions at a point of it.
+std::vector<int> skCyclicOrder(const std::vector<double3> &unitToSite, std::vector<int> sites,
+                               const double3 &direction)
+{
+  double3 middle(0.0, 0.0, 0.0);
+  for (int s : sites)
+    middle = middle + unitToSite[static_cast<size_t>(s)];
+  middle = (1.0 / static_cast<double>(sites.size())) * middle;
+  // the angles are measured from the first site that does not sit at the middle; when every site does (all their
+  // directions coincide) there is no order to decide, and the normalisation divided by zero
+  double3 across(0.0, 0.0, 0.0);
+  for (int s : sites)
+  {
+    across = unitToSite[static_cast<size_t>(s)] - middle;
+    if (across.length_squared() > 0.0)
+      break;
+  }
+  if (!(across.length_squared() > 0.0))
+    return sites;
+  across = (1.0 / across.length()) * across;
+  const double3 round = double3::cross(direction, across);
+  std::vector<std::pair<double, int>> byAngle;
+  for (int s : sites)
+  {
+    const double3 offset = unitToSite[static_cast<size_t>(s)] - middle;
+    byAngle.emplace_back(std::atan2(double3::dot(offset, round), double3::dot(offset, across)), s);
+  }
+  std::sort(byAngle.begin(), byAngle.end());
+  for (size_t s = 0; s < sites.size(); ++s)
+    sites[s] = byAngle[s].second;
+  return sites;
+}
+
+// A rate too small to have a reliable sign means one of two things. The site can lie on the same curve as the
+// triple, in which case it is tied with them along the whole of it and there is nothing to decide: every triple
+// of such a set names one curve, so they are one branch and it holds them all, in cyclic order round the direction.
+// Otherwise the gap is governed by curvature rather than slope, which this test cannot see; such a branch is
+// admitted and reported through `ambiguous`.
 std::vector<SKApolloniusBranch> skVertexBranches(const double3 &centre, const std::vector<double3> &siteCentres,
-                                                 int &ambiguous)
+                                                 const std::vector<double> &siteRadii, int &ambiguous)
 {
   const int count = static_cast<int>(siteCentres.size());
   std::vector<double3> unitToSite(static_cast<size_t>(count));
@@ -267,6 +367,7 @@ std::vector<SKApolloniusBranch> skVertexBranches(const double3 &centre, const st
 
   const double decidableRate = 1.0e-9;
   std::vector<SKApolloniusBranch> branches;
+  std::vector<std::vector<int>> facets; // the sites of each branch by position, to know one seen before
   for (int i = 0; i < count; ++i)
   {
     for (int j = i + 1; j < count; ++j)
@@ -285,6 +386,7 @@ std::vector<SKApolloniusBranch> skVertexBranches(const double3 &centre, const st
           const double3 direction = sign * tangent;
           bool outgoing = true;
           bool undecided = false;
+          std::vector<int> facet = {i, j, k};
           for (int m = 0; m < count && outgoing; ++m)
           {
             if (m == i || m == j || m == k)
@@ -294,13 +396,28 @@ std::vector<SKApolloniusBranch> skVertexBranches(const double3 &centre, const st
             if (rate < -decidableRate)
               outgoing = false;
             else if (rate <= decidableRate)
-              undecided = true;
+            {
+              if (skOnCurveOf(siteCentres, siteRadii, i, j, k, m))
+                facet.push_back(m);
+              else
+                undecided = true;
+            }
           }
           if (!outgoing)
             continue;
+
+          // The same curve leaving the same way, reached again through another triple of its sites.
+          std::sort(facet.begin(), facet.end());
+          bool seen = false;
+          for (size_t b = 0; b < branches.size() && !seen; ++b)
+            seen = facets[b] == facet && double3::dot(branches[b].direction, direction) > 0.0;
+          if (seen)
+            continue;
+
           if (undecided)
             ++ambiguous;
-          branches.emplace_back(std::array<int, 3>{{i, j, k}}, direction);
+          facets.push_back(facet);
+          branches.emplace_back(skCyclicOrder(unitToSite, facet, direction), direction);
         }
       }
     }
@@ -308,7 +425,12 @@ std::vector<SKApolloniusBranch> skVertexBranches(const double3 &centre, const st
   return branches;
 }
 
-int64_t skTangencyOrientation(const double3 &centre, double radius, const std::vector<double3> &siteCentres,
+// Orientation of the tetrahedron of unit directions from the centre of a tangent sphere to its four sites, taken
+// in canonical site order. The directions and not the tangency points themselves, which stand at the signed radius
+// along them: a negative radius puts each point on the far side of the centre, turning the tetrahedron inside out,
+// so one root of each sign would come out with the same sign here and the second to be found be taken for the
+// first.
+int64_t skTangencyOrientation(const double3 &centre, const std::vector<double3> &siteCentres,
                               const std::array<int, 4> &permutation)
 {
   std::array<double3, 4> tangency{};
@@ -316,7 +438,7 @@ int64_t skTangencyOrientation(const double3 &centre, double radius, const std::v
   {
     const double3 delta = siteCentres[static_cast<size_t>(permutation[static_cast<size_t>(i)])] - centre;
     const double length = delta.length();
-    tangency[static_cast<size_t>(i)] = (length > 1.0e-12) ? centre + (radius / length) * delta : centre;
+    tangency[static_cast<size_t>(i)] = (length > 1.0e-12) ? (1.0 / length) * delta : double3(0.0, 0.0, 0.0);
   }
   const double determinant =
       double3::dot(tangency[1] - tangency[0], double3::cross(tangency[2] - tangency[0], tangency[3] - tangency[0]));
@@ -325,6 +447,20 @@ int64_t skTangencyOrientation(const double3 &centre, double radius, const std::v
 
 namespace SKApolloniusAlgebra
 {
+// The two roots of a s^2 + b s + c = 0, the one written (-b + root) / 2a first and the one with the root
+// taken away second, for a not zero and `squareRoot` the root of the discriminant.
+//
+// Written that way, one of the two is a difference of numbers nearly alike whenever a c is small beside b^2,
+// and what is left of it is the rounding of the other. So the sum that does not cancel is formed once, and
+// gives one root divided by a and the other as c divided by it.
+std::pair<double, double> quadraticRoots(double a, double b, double c, double squareRoot)
+{
+  const double sum = -0.5 * (b + std::copysign(squareRoot, b));
+  if (sum == 0.0)
+    return {0.0, 0.0}; // b and the discriminant both nothing, so c is too: a double root at zero
+  return (b >= 0.0) ? std::pair<double, double>(c / sum, sum / a) : std::pair<double, double>(sum / a, c / sum);
+}
+
 std::vector<SKApolloniusTangentSphere> solveTangencyRows(const std::array<double3, 3> &rows,
                                                          const double3 &timeCoefficients, const double3 &constants,
                                                          const double3 &referenceCentre, double referenceRadius,
@@ -422,12 +558,19 @@ std::vector<SKApolloniusTangentSphere> solveTangencyRows(const std::array<double
   }
   else
   {
-    const double discriminant = b * b - 4.0 * a * c;
+    double discriminant = b * b - 4.0 * a * c;
+    // A double root is a discriminant of zero formed as the difference of two equal numbers, and comes out as
+    // their rounding, of either sign: four spheres in a plane whose tangent sphere has its centre in that plane
+    // lost it whenever the rounding fell below zero. What is nothing against the terms it is formed of is taken
+    // as nothing; those are the two squares that c is itself the difference of, c being as small as b there.
+    const double discriminantScale = b * b + 4.0 * std::abs(a) * (double3::dot(offset, offset) + reach * reach);
+    if (discriminant < 0.0 && discriminant >= -1.0e-11 * discriminantScale)
+      discriminant = 0.0;
     if (discriminant < 0.0)
       return {};
-    const double squareRoot = std::sqrt(discriminant);
-    roots[static_cast<size_t>(rootCount++)] = (-b + squareRoot) / (2.0 * a);
-    roots[static_cast<size_t>(rootCount++)] = (-b - squareRoot) / (2.0 * a);
+    const std::pair<double, double> bothRoots = quadraticRoots(a, b, c, std::sqrt(discriminant));
+    roots[static_cast<size_t>(rootCount++)] = bothRoots.first;
+    roots[static_cast<size_t>(rootCount++)] = bothRoots.second;
   }
 
   std::vector<SKApolloniusTangentSphere> spheres;
@@ -453,12 +596,27 @@ void tangencyRow(const double3 &centre, double radius, const double3 &referenceC
              (double3::dot(referenceCentre, referenceCentre) - referenceRadius * referenceRadius);
 }
 
-std::vector<double3> trisectorPointsAtClearance(const std::vector<double3> &centres, const std::vector<double> &radii,
-                                                double clearance)
+// The line the centre of a sphere tangent to three sites lies on at one clearance, and the quadratic that places
+// it along that line: a t^2 + b t + c = 0 for the centre base + t direction. Nothing where the two linear
+// conditions do not meet in a line, which is where the three centres are collinear.
+//
+// The base is linear in the clearance and the direction does not depend on it, so the discriminant
+// b^2 - 4 a c is a quadratic polynomial of the clearance: the clearances at which the trisector exists are an
+// interval between its roots (or what lies outside them).
+struct TrisectorLevel
+{
+  double3 base{};
+  double3 direction{};
+  double directionLength = 0.0;
+  double a = 0.0;
+  double b = 0.0;
+  double discriminant = 0.0;
+};
+
+std::optional<TrisectorLevel> trisectorLevel(const std::vector<double3> &centres, const std::vector<double> &radii,
+                                             double clearance)
 {
   const double referenceDistance = radii[0] + clearance;
-  if (referenceDistance < 0.0)
-    return {};
 
   std::array<double3, 2> rows{};
   std::array<double, 2> constants = {0.0, 0.0};
@@ -474,28 +632,116 @@ std::vector<double3> trisectorPointsAtClearance(const std::vector<double3> &cent
   const double directionLength = direction.length();
   const double scale = std::max(rows[0].length(), rows[1].length());
   if (scale <= 0.0 || directionLength < 1.0e-12 * scale * scale)
-    return {};
+    return std::nullopt;
 
   double3x3 matrix(double3(rows[0].x, rows[1].x, direction.x), double3(rows[0].y, rows[1].y, direction.y),
                    double3(rows[0].z, rows[1].z, direction.z));
   if (std::abs(matrix.determinant()) < 1.0e-30)
-    return {};
+    return std::nullopt;
   const double3 base = matrix.inverse() * double3(constants[0], constants[1], 0.0);
 
   const double3 offset = base - centres[0];
   const double a = double3::dot(direction, direction);
   const double b = 2.0 * double3::dot(offset, direction);
   const double c = double3::dot(offset, offset) - referenceDistance * referenceDistance;
-  const double discriminant = b * b - 4.0 * a * c;
-  if (discriminant < 0.0)
+
+  TrisectorLevel level;
+  level.base = base;
+  level.direction = direction;
+  level.directionLength = directionLength;
+  level.a = a;
+  level.b = b;
+  level.discriminant = b * b - 4.0 * a * c;
+  return level;
+}
+
+std::vector<double3> trisectorPointsAtClearance(const std::vector<double3> &centres, const std::vector<double> &radii,
+                                                double clearance)
+{
+  // The conditions below are the tangencies squared, so a clearance deeper than any of the three radii would be
+  // answered with the extraneous roots of the squaring.
+  const double referenceDistance = radii[0] + clearance;
+  if (referenceDistance < 0.0 || radii[1] + clearance < 0.0 || radii[2] + clearance < 0.0)
     return {};
 
-  const double root = std::sqrt(discriminant);
+  const std::optional<TrisectorLevel> level = trisectorLevel(centres, radii, clearance);
+  if (!level || level->discriminant < 0.0)
+    return {};
+  const double3 &base = level->base;
+  const double3 &direction = level->direction;
+  const double directionLength = level->directionLength;
+  const double a = level->a;
+  const double b = level->b;
+
+  const double root = std::sqrt(level->discriminant);
   std::vector<double3> points;
   points.push_back(base + ((-b + root) / (2.0 * a)) * direction);
-  if (root > 1.0e-9 * (std::abs(b) + a))
+
+  // The two are one where they lie within a billionth of an Angstrom of each other. That is a distance and has to
+  // be asked as one: the coefficients of the quadratic are of different powers of a length, so against a sum of
+  // them how near the two have to be to count as one would depend on how large the structure is.
+  if ((root / a) * directionLength > 1.0e-9)
     points.push_back(base + ((-b - root) / (2.0 * a)) * direction);
   return points;
+}
+
+// The trisector of three sites whose centres lie on one line: a circle about that line, of one clearance the
+// whole way round. With x the place along the line and rho the distance from it, the tangencies are
+// (x - t_i)^2 + rho^2 = (r_i + clearance)^2 with t_i the places of the centres, and the differences of them are
+// two linear conditions on x and the clearance. Nothing where the centres are not on a line (to the tolerance at
+// which 'trisectorLevel' gives up), or where there is no such circle.
+struct TrisectorCircle
+{
+  double3 centre{};
+  double3 axis{};
+  double radius = 0.0;
+  double clearance = 0.0;
+};
+
+std::optional<TrisectorCircle> collinearTrisectorCircle(const std::vector<double3> &centres,
+                                                        const std::vector<double> &radii)
+{
+  const double3 first = centres[1] - centres[0];
+  const double3 second = centres[2] - centres[0];
+  const double scale = 2.0 * std::max(first.length(), second.length());
+  if (scale <= 0.0 || 4.0 * double3::cross(first, second).length() >= 1.0e-12 * scale * scale)
+    return std::nullopt;
+
+  const double3 axis = skNormalize(first.length() > second.length() ? first : second);
+  const double t1 = double3::dot(first, axis);
+  const double t2 = double3::dot(second, axis);
+  const double d1 = radii[1] - radii[0];
+  const double d2 = radii[2] - radii[0];
+  // -2 t_i x - 2 d_i clearance = r_i^2 - r_0^2 - t_i^2
+  const double rhs1 = radii[1] * radii[1] - radii[0] * radii[0] - t1 * t1;
+  const double rhs2 = radii[2] * radii[2] - radii[0] * radii[0] - t2 * t2;
+  const double determinant = 4.0 * (t1 * d2 - t2 * d1);
+  const double size = std::max(std::max(std::abs(t1), std::abs(t2)), std::max(std::abs(d1), std::abs(d2)));
+  if (std::abs(determinant) <= 1.0e-12 * size * size)
+    return std::nullopt;
+  const double x = (-2.0 * d2 * rhs1 + 2.0 * d1 * rhs2) / determinant;
+  const double clearance = (-2.0 * t1 * rhs2 + 2.0 * t2 * rhs1) / determinant;
+  if (radii[0] + clearance < 0.0 || radii[1] + clearance < 0.0 || radii[2] + clearance < 0.0)
+    return std::nullopt;
+  const double radiusSquared = (radii[0] + clearance) * (radii[0] + clearance) - x * x;
+  if (!(radiusSquared > 1.0e-18))
+    return std::nullopt;
+
+  TrisectorCircle circle;
+  circle.centre = centres[0] + x * axis;
+  circle.axis = axis;
+  circle.radius = std::sqrt(radiusSquared);
+  circle.clearance = clearance;
+  return circle;
+}
+
+// The pair of directions the angle about the axis of a bisector sheet is measured in.
+std::pair<double3, double3> sheetAngleFrame(const double3 &axis)
+{
+  const double3 reference = (std::abs(axis.x) < 0.9) ? double3(1.0, 0.0, 0.0) : double3(0.0, 1.0, 0.0);
+  double3 inPlane = double3::cross(axis, reference);
+  inPlane = (1.0 / inPlane.length()) * inPlane;
+  return {inPlane, double3::cross(axis, inPlane)};
 }
 
 std::optional<double3> bisectorSheetPoint(const double3 &firstCentre, double firstRadius, const double3 &secondCentre,
@@ -519,12 +765,28 @@ std::optional<double3> bisectorSheetPoint(const double3 &firstCentre, double fir
     return std::nullopt;
   const double radial = std::sqrt(radialSquared);
 
-  const double3 reference = (std::abs(axis.x) < 0.9) ? double3(1.0, 0.0, 0.0) : double3(0.0, 1.0, 0.0);
-  double3 inPlane = double3::cross(axis, reference);
-  inPlane = (1.0 / inPlane.length()) * inPlane;
-  const double3 across = double3::cross(axis, inPlane);
-
+  const std::pair<double3, double3> frame = sheetAngleFrame(axis);
+  const double3 &inPlane = frame.first;
+  const double3 &across = frame.second;
   return firstCentre + along * axis + (radial * std::cos(angle)) * inPlane + (radial * std::sin(angle)) * across;
+}
+
+// A point of a bisector sheet the other way about: the sheet laid flat as a disc, with the distance from the
+// centre the clearance above the apex and the angle the angle about the axis. The sheet is one branch of a
+// hyperboloid of revolution, or a plane, and either way this is one to one, so curves on the sheet keep their
+// nesting on the disc.
+double2 flattenedOnSheet(const double3 &firstCentre, double firstRadius, const double3 &secondCentre,
+                         double secondRadius, const double3 &point)
+{
+  double3 axis = secondCentre - firstCentre;
+  const double separation = axis.length();
+  axis = (1.0 / separation) * axis;
+  const std::pair<double3, double3> frame = sheetAngleFrame(axis);
+  const double3 offset = point - firstCentre;
+  const double apex = 0.5 * (separation - firstRadius - secondRadius);
+  const double height = std::max(0.0, offset.length() - firstRadius - apex);
+  const double angle = std::atan2(double3::dot(offset, frame.second), double3::dot(offset, frame.first));
+  return double2(height * std::cos(angle), height * std::sin(angle));
 }
 
 std::vector<SKApolloniusTangentSphere> tangentSpheresOf(const std::vector<double3> &centres,
@@ -755,23 +1017,25 @@ void sweepCell(const double3x3 &unitCell, const double3x3 &inverseCell, const do
                std::unordered_set<SKApolloniusSiteTuple, SKApolloniusSiteTupleHash> &candidateTriples);
 
 void mergeCotangentVertices(const double3x3 &unitCell, const double3x3 &inverseCell,
-                            const double3 &perpendicularWidths, const SKApolloniusSiteGrid &grid,
-                            SKApolloniusDiagram &diagram);
+                            const double3 &perpendicularWidths, const std::vector<double> &radii,
+                            const SKApolloniusSiteGrid &grid, SKApolloniusDiagram &diagram);
 
 void pairEdges(
     const double3x3 &unitCell, const std::vector<double> &radii, const SKApolloniusSiteGrid &grid,
-    const std::map<SKApolloniusSiteTuple, std::vector<IncidentBranch>> &tripleLookup, SKApolloniusDiagram &diagram);
+    const std::map<SKApolloniusSiteTuple, std::vector<IncidentBranch>> &tripleLookup, SKApolloniusRegion region,
+    SKApolloniusDiagram &diagram, std::map<int, std::vector<double3>> &arcPaths);
 
 void recoverRings(const double3x3 &unitCell, const double3x3 &inverseCell, const std::vector<double> &radii,
                   double maximumRadius, double emptyRadiusBound, bool allowNegativeRadius,
                   const SKApolloniusSiteGrid &grid,
                   const std::unordered_set<SKApolloniusSiteTuple, SKApolloniusSiteTupleHash> &candidateTriples,
-                  const std::map<SKApolloniusSiteTuple, std::vector<IncidentBranch>> &tripleLookup,
+                  std::unordered_set<SKApolloniusSiteTuple, SKApolloniusSiteTupleHash> &carriedTriples,
                   SKApolloniusDiagram &diagram, std::unordered_map<int, double> &ringTopClearance);
 
-void assembleFacesAndCells(const double3x3 &unitCell, const std::vector<double> &radii,
-                           const SKApolloniusSiteGrid &grid, int siteCount,
-                           const std::unordered_map<int, double> &ringTopClearance, SKApolloniusDiagram &diagram);
+void assembleFacesAndCells(const double3x3 &unitCell, const double3x3 &inverseCell, const std::vector<double> &radii,
+                           double maximumRadius, const SKApolloniusSiteGrid &grid, int siteCount,
+                           const std::unordered_map<int, double> &ringTopClearance,
+                           const std::map<int, std::vector<double3>> &arcPaths, SKApolloniusDiagram &diagram);
 
 void verifyDiagram(const double3x3 &unitCell, const double3x3 &inverseCell, const double3 &perpendicularWidths,
                    SKApolloniusDiagram &diagram);
@@ -787,6 +1051,10 @@ SKApolloniusDiagram create(const double3x3 &unitCell, const std::vector<double3>
     return diagram;
 
   double3x3 mutableCell = unitCell;
+  // A cell without volume has no inverse: its 0 / 0 went on into the bin counts, the conversion of a NaN to an
+  // integer, before anything refused the cell.
+  if (!(std::abs(mutableCell.determinant()) > 1.0e-12))
+    throw std::invalid_argument("SKApolloniusDiagram: the unit cell has no volume");
   const double3x3 inverseCell = mutableCell.inverse();
   const double volume = std::abs(mutableCell.determinant());
 
@@ -815,6 +1083,27 @@ SKApolloniusDiagram create(const double3x3 &unitCell, const std::vector<double3>
       for (const SKVoronoiFace &face : radicalCells[static_cast<size_t>(i)].faces)
         adjacency[static_cast<size_t>(i)].emplace_back(face.neighborIndex, face.neighborImage);
     }
+
+    // Whether the spheres leave any free space at all, which the radical cells say exactly. A point is outside
+    // every sphere when its power to the nearest site is positive; within a cell that power is the cell's own
+    // site's, |x - c|^2 - r^2, a convex function, so over the cell it is greatest at a corner. Where no corner
+    // of any cell is outside its own sphere the spheres cover the crystal, and a diagram of the free space
+    // then has no vertex because there is none to have, not because one was missed.
+    bool anyFreeCorner = false;
+    for (int i = 0; i < siteCount && !anyFreeCorner; ++i)
+    {
+      // (the corners of a cell are given from its site)
+      for (const double3 &corner : radicalCells[static_cast<size_t>(i)].verticesCartesian)
+      {
+        if (corner.length_squared() >
+            radii[static_cast<size_t>(i)] * radii[static_cast<size_t>(i)] * (1.0 + 1.0e-12))
+        {
+          anyFreeCorner = true;
+          break;
+        }
+      }
+    }
+    diagram.verification.solidThroughout = !anyFreeCorner;
   }
   catch (...)
   {
@@ -902,6 +1191,12 @@ SKApolloniusDiagram create(const double3x3 &unitCell, const std::vector<double3>
     }
   }
 
+  // A curve with more than three sites on it is named by three of them, the first three once its sites are
+  // sorted. Sorting by site and then by image is unmoved by a lattice translation, so both ends of an arc, which
+  // see the same sites in frames a translation apart, pick the same three. `carriedTriples` has every triple of
+  // a curve's sites, for the search below for curves that carry no vertex, to which any of them would otherwise
+  // look like a curve of its own.
+  std::unordered_set<SKApolloniusSiteTuple, SKApolloniusSiteTupleHash> carriedTriples;
   auto buildTripleLookup = [&]() -> std::map<SKApolloniusSiteTuple, std::vector<IncidentBranch>> {
     std::map<SKApolloniusSiteTuple, std::vector<IncidentBranch>> lookup;
     for (size_t v = 0; v < diagram.vertices.size(); ++v)
@@ -909,15 +1204,32 @@ SKApolloniusDiagram create(const double3x3 &unitCell, const std::vector<double3>
       const SKApolloniusVertex &vertex = diagram.vertices[v];
       for (size_t b = 0; b < vertex.branches.size(); ++b)
       {
-        std::vector<int> indices = {0, 0, 0};
-        std::vector<int3> images = {int3(), int3(), int3()};
-        for (int s = 0; s < 3; ++s)
+        std::vector<std::pair<int, int3>> curveSites;
+        for (int position : vertex.branches[b].sites)
         {
-          const int local = skTripleGet(vertex.branches[b].sites, s);
-          indices[static_cast<size_t>(s)] = vertex.siteIndices[static_cast<size_t>(local)];
-          images[static_cast<size_t>(s)] = vertex.siteImages[static_cast<size_t>(local)];
+          curveSites.emplace_back(vertex.siteIndices[static_cast<size_t>(position)],
+                                  vertex.siteImages[static_cast<size_t>(position)]);
         }
-        const auto result = skCanonicalTuple(indices, images, 3);
+        std::sort(curveSites.begin(), curveSites.end(), skSiteImageLess);
+
+        auto keyOf = [&](size_t first, size_t second, size_t third) -> std::pair<SKApolloniusSiteTuple, int3> {
+          const std::vector<int> indices = {curveSites[first].first, curveSites[second].first,
+                                            curveSites[third].first};
+          const std::vector<int3> images = {curveSites[first].second, curveSites[second].second,
+                                            curveSites[third].second};
+          return skCanonicalTuple(indices, images, 3);
+        };
+
+        for (size_t first = 0; first < curveSites.size(); ++first)
+        {
+          for (size_t second = first + 1; second < curveSites.size(); ++second)
+          {
+            for (size_t third = second + 1; third < curveSites.size(); ++third)
+              carriedTriples.insert(keyOf(first, second, third).first);
+          }
+        }
+
+        const auto result = keyOf(0, 1, 2);
         lookup[result.first].push_back(
             IncidentBranch{static_cast<int>(v), static_cast<int>(b), result.second});
       }
@@ -929,16 +1241,20 @@ SKApolloniusDiagram create(const double3x3 &unitCell, const std::vector<double3>
   sweepCell(unitCell, inverseCell, perpendicularWidths, radii, maximumRadius, emptyRadiusBound, emptinessTolerance,
             allowNegativeRadius, grid, diagram, vertexLookup, solvedQuadruples, candidateTriples);
 
-  mergeCotangentVertices(unitCell, inverseCell, perpendicularWidths, grid, diagram);
+  mergeCotangentVertices(unitCell, inverseCell, perpendicularWidths, radii, grid, diagram);
 
   const auto tripleLookup = buildTripleLookup();
-  pairEdges(unitCell, radii, grid, tripleLookup, diagram);
+
+  // Each arc's samples in order, in its own frame, for what the faces below need to know about where it runs.
+  std::map<int, std::vector<double3>> arcPaths;
+  pairEdges(unitCell, radii, grid, tripleLookup, region, diagram, arcPaths);
 
   std::unordered_map<int, double> ringTopClearance;
   recoverRings(unitCell, inverseCell, radii, maximumRadius, emptyRadiusBound, allowNegativeRadius, grid,
-               candidateTriples, tripleLookup, diagram, ringTopClearance);
+               candidateTriples, carriedTriples, diagram, ringTopClearance);
 
-  assembleFacesAndCells(unitCell, radii, grid, siteCount, ringTopClearance, diagram);
+  assembleFacesAndCells(unitCell, inverseCell, radii, maximumRadius, grid, siteCount, ringTopClearance, arcPaths,
+                        diagram);
 
   verifyDiagram(unitCell, inverseCell, perpendicularWidths, diagram);
 
@@ -976,7 +1292,7 @@ void storeCertifiedVertex(const double3x3 &unitCell, const double3x3 &inverseCel
   std::vector<double3> shiftedCentres(4);
   for (int s = 0; s < 4; ++s)
     shiftedCentres[static_cast<size_t>(s)] = centres[static_cast<size_t>(s)] + latticeShift;
-  key.orientation = skTangencyOrientation(wrappedCentre, sphere.radius, shiftedCentres, permutation);
+  key.orientation = skTangencyOrientation(wrappedCentre, shiftedCentres, permutation);
   if (vertexLookup.find(key) != vertexLookup.end())
     return;
 
@@ -1057,7 +1373,9 @@ void sweepCell(const double3x3 &unitCell, const double3x3 &inverseCell, const do
     double searchRadius = maximumRadius + 4.0 * radius + 1.0;
     double smallest = 0.0;
     bool found = false;
-    for (int attempt = 0; attempt < 8; ++attempt)
+    // (one attempt more than the doublings: a site first found on the last doubling still has the nearest
+    // looked for again at the radius that follows from it, which used to be skipped)
+    for (int attempt = 0; attempt < 9; ++attempt)
     {
       found = false;
       smallest = std::numeric_limits<double>::max();
@@ -1066,6 +1384,8 @@ void sweepCell(const double3x3 &unitCell, const double3x3 &inverseCell, const do
         smallest = std::min(smallest, (centre - image).length() - radii[static_cast<size_t>(j)]);
       });
       if (found && searchRadius >= smallest + 4.0 * radius + maximumRadius)
+        break;
+      if (!found && attempt >= 7)
         break;
       searchRadius = found ? (smallest + 4.0 * radius + maximumRadius + 1.0e-6) : (2.0 * searchRadius);
     }
@@ -1229,8 +1549,8 @@ void sweepCell(const double3x3 &unitCell, const double3x3 &inverseCell, const do
 }
 
 void mergeCotangentVertices(const double3x3 &unitCell, const double3x3 &inverseCell,
-                            const double3 &perpendicularWidths, const SKApolloniusSiteGrid &grid,
-                            SKApolloniusDiagram &diagram)
+                            const double3 &perpendicularWidths, const std::vector<double> &radii,
+                            const SKApolloniusSiteGrid &grid, SKApolloniusDiagram &diagram)
 {
   const double coincidenceTolerance = 1.0e-6;
   const int rawCount = static_cast<int>(diagram.vertices.size());
@@ -1281,13 +1601,16 @@ void mergeCotangentVertices(const double3x3 &unitCell, const double3x3 &inverseC
 
     SKApolloniusVertex vertex(leader.position, leader.radius, {}, {}, {});
     std::vector<double3> siteCentres;
+    std::vector<double> siteRadii;
     for (const auto &pair : cotangent)
     {
       vertex.siteIndices.push_back(pair.first);
       vertex.siteImages.push_back(pair.second);
       siteCentres.push_back(grid.positions[static_cast<size_t>(pair.first)] + unitCell * double3(pair.second));
+      siteRadii.push_back(radii[static_cast<size_t>(pair.first)]);
     }
-    vertex.branches = skVertexBranches(vertex.position, siteCentres, diagram.verification.ambiguousBranches);
+    vertex.branches =
+        skVertexBranches(vertex.position, siteCentres, siteRadii, diagram.verification.ambiguousBranches);
     if (vertex.siteIndices.size() > 4)
       ++diagram.verification.degenerateVertices;
     merged.push_back(std::move(vertex));
@@ -1297,7 +1620,8 @@ void mergeCotangentVertices(const double3x3 &unitCell, const double3x3 &inverseC
 
 void pairEdges(const double3x3 &unitCell, const std::vector<double> &radii, const SKApolloniusSiteGrid &grid,
                const std::map<SKApolloniusSiteTuple, std::vector<IncidentBranch>> &tripleLookup,
-               SKApolloniusDiagram &diagram)
+               SKApolloniusRegion region, SKApolloniusDiagram &diagram,
+               std::map<int, std::vector<double3>> &arcPaths)
 {
   enum class Shape
   {
@@ -1309,6 +1633,7 @@ void pairEdges(const double3x3 &unitCell, const std::vector<double> &radii, cons
   struct OrderedVertex
   {
     int vertex = 0;
+    int branch = 0;
     int3 offset{};
     double along = 0.0;
     bool forward = false;
@@ -1320,7 +1645,22 @@ void pairEdges(const double3x3 &unitCell, const std::vector<double> &radii, cons
     const std::vector<IncidentBranch> &incident = entry.second;
     if (incident.size() < 2)
     {
+      // A triple with a single vertex is an arc clipped by the boundary of the free region. That is the free
+      // region's excuse and no other's. Over all of space the vertices of negative clearance are in the diagram,
+      // nothing is clipped, and an arc with one end is an arc whose other end was not found.
+      if (region == SKApolloniusRegion::EntireSpace)
+      {
+        ++diagram.verification.unpairedTriples;
+        continue;
+      }
       ++diagram.verification.truncatedTriples;
+      if (!incident.empty())
+      {
+        diagram.verification.truncatedSheets += static_cast<int>(
+            diagram.vertices[static_cast<size_t>(incident.front().vertex)]
+                .branches[static_cast<size_t>(incident.front().branch)]
+                .sites.size());
+      }
       continue;
     }
 
@@ -1377,6 +1717,7 @@ void pairEdges(const double3x3 &unitCell, const std::vector<double> &radii, cons
     double flattening = 0.0;
     double extent = 0.0;
     double heightSquared = 0.0;
+    bool nearlyParabolic = false; // the conic's centre is too far off to measure from; see below
 
     const double radiusScale =
         std::max(std::max(tangentRadii[0], tangentRadii[1]), std::max(tangentRadii[2], 1.0));
@@ -1424,7 +1765,28 @@ void pairEdges(const double3x3 &unitCell, const std::vector<double> &radii, cons
       heightSquared = double3::dot(fromSite, fromSite);
       flattening = 1.0 - rate * rate;
 
-      if (rate < 1.0)
+      // Both closed forms below measure along the first axis from the centre of the conic, which stands at
+      // h g / (1 - g^2) for h the reach. As g comes to one that runs off to infinity, on the ellipse's side
+      // as on the hyperbola's, and a coordinate of a few Angstrom taken as the difference of two numbers
+      // that large has no digits left. The stretch is told by what goes wrong in it: the centre being further
+      // off than ten thousand times as far as any vertex on the curve is from the plane's origin. Past it every
+      // vertex is on the one part of the conic that passes near the origin; that part is a graph over the second
+      // axis, which orders it, and it is placed from the tangency to site 0 directly, with no centre in it.
+      double span = radiusScale;
+      for (const IncidentBranch &branchEntry : incident)
+      {
+        const double3 position =
+            diagram.vertices[static_cast<size_t>(branchEntry.vertex)].position - unitCell * double3(branchEntry.offset);
+        span = std::max(span, (position - planeOrigin).length());
+      }
+      const double centreTooFarOff = 1.0e4;
+      nearlyParabolic = std::abs(reach * rate) >= centreTooFarOff * span * std::abs(flattening);
+
+      if (nearlyParabolic)
+      {
+        shape = Shape::Branch;
+      }
+      else if (rate < 1.0)
       {
         shape = Shape::Ellipse;
         centreOffset = reach * rate / flattening;
@@ -1440,11 +1802,9 @@ void pairEdges(const double3x3 &unitCell, const std::vector<double> &radii, cons
       else
       {
         shape = Shape::Branch;
-        if (std::abs(flattening) > 1.0e-12)
-        {
-          centreOffset = reach * rate / flattening;
-          extent = reach * reach / flattening - heightSquared;
-        }
+        // The same constants as the ellipse's, and used the same way to place a point on the curve.
+        centreOffset = reach * rate / flattening;
+        extent = reach * reach / flattening - heightSquared;
       }
     }
 
@@ -1482,15 +1842,21 @@ void pairEdges(const double3x3 &unitCell, const std::vector<double> &radii, cons
           forward = secondStep > 0.0;
         }
       }
-      ordered.push_back(OrderedVertex{branchEntry.vertex, branchEntry.offset, along, forward});
+      ordered.push_back(OrderedVertex{branchEntry.vertex, branchEntry.branch, branchEntry.offset, along, forward});
     }
     if (ordered.size() < 2)
     {
       ++diagram.verification.unpairedTriples;
       continue;
     }
-    std::sort(ordered.begin(), ordered.end(),
-              [](const OrderedVertex &lhs, const OrderedVertex &rhs) { return lhs.along < rhs.along; });
+    // A curve that runs straight through a vertex of more than four sites has that vertex on it twice, at one
+    // and the same place: once for the half that arrives and once for the half that leaves. The half that
+    // arrives is the one whose edge leaves the vertex against the ordering, and it comes first.
+    std::sort(ordered.begin(), ordered.end(), [](const OrderedVertex &lhs, const OrderedVertex &rhs) {
+      if (lhs.along != rhs.along)
+        return lhs.along < rhs.along;
+      return !lhs.forward && rhs.forward;
+    });
 
     double3 lineBase{};
     double branchSign = 1.0;
@@ -1499,7 +1865,7 @@ void pairEdges(const double3x3 &unitCell, const std::vector<double> &radii, cons
         diagram.vertices[static_cast<size_t>(reference.vertex)].position - unitCell * double3(reference.offset);
     if (shape == Shape::Line)
       lineBase = referencePosition - reference.along * lineDirection;
-    else if (shape == Shape::Branch && std::abs(flattening) > 1.0e-12)
+    else if (shape == Shape::Branch && !nearlyParabolic)
     {
       const double first = double3::dot(referencePosition - planeOrigin, firstAxis) - centreOffset;
       branchSign = (first < 0.0) ? -1.0 : 1.0;
@@ -1522,7 +1888,7 @@ void pairEdges(const double3x3 &unitCell, const std::vector<double> &radii, cons
       else
       {
         second = alongParam;
-        if (std::abs(flattening) > 1.0e-12)
+        if (!nearlyParabolic)
         {
           const double squared = (extent - second * second) / flattening;
           if (squared < 0.0)
@@ -1531,9 +1897,19 @@ void pairEdges(const double3x3 &unitCell, const std::vector<double> &radii, cons
         }
         else
         {
-          if (std::abs(reach) < 1.0e-12)
+          // With no centre to measure from, straight from the tangency to site 0: u^2 + v^2 + |c_0 - o|^2 =
+          // (h + g u)^2 for h the reach, which is (1 - g^2) u^2 - 2 h g u + w = 0 with w = v^2 + |c_0 - o|^2
+          // - h^2. Of its two roots the one wanted is the one that stays where it is as g goes to one, where
+          // the other goes to infinity; it is taken as w over the larger of the two sums the formula offers,
+          // which loses nothing however small 1 - g^2 is and is the parabola's own 2 h u = w when it is zero.
+          const double remainder = second * second + heightSquared - reach * reach;
+          const double discriminant = reach * reach * rate * rate - flattening * remainder;
+          if (discriminant < 0.0)
             return std::nullopt;
-          first = (second * second + heightSquared - reach * reach) / (2.0 * reach);
+          const double denominator = reach * rate + std::copysign(std::sqrt(discriminant), reach);
+          if (std::abs(denominator) < 1.0e-12)
+            return std::nullopt;
+          first = remainder / denominator;
         }
       }
 
@@ -1562,6 +1938,7 @@ void pairEdges(const double3x3 &unitCell, const std::vector<double> &radii, cons
       turningPoints[static_cast<size_t>(turningCount++)] = 0.0;
     }
 
+    std::vector<char> paired(ordered.size(), 0);
     for (size_t p = 0; p < ordered.size(); ++p)
     {
       const size_t q = (p + 1) % ordered.size();
@@ -1578,13 +1955,31 @@ void pairEdges(const double3x3 &unitCell, const std::vector<double> &radii, cons
       const int3 fromOffset = ordered[p].offset;
       const int3 toOffset = ordered[q].offset;
 
-      if (fromVertex == toVertex && fromOffset.x == toOffset.x && fromOffset.y == toOffset.y &&
+      // The pair that closes the ordering, from its last vertex round to its first.
+      const bool wraps = q < p;
+
+      // An open curve has no such arc: it is ordered one way only, and its clearance grows without bound
+      // towards both of its ends, so an edge that runs outwards from an extreme vertex has to end at a vertex
+      // further out, of positive clearance, that was not found.
+      if (wraps && shape != Shape::Ellipse)
+      {
+        ++diagram.verification.unpairedTriples;
+        continue;
+      }
+
+      // The two halves of a trisector that runs through a vertex are consecutive in this ordering, and
+      // the arc between them is the point itself rather than an edge. Not so round the closing pair of an
+      // ellipse: with that vertex the only one on it, the arc from the half that leaves round to the half
+      // that arrives is the whole of the curve, and an edge.
+      if (!wraps && fromVertex == toVertex && fromOffset.x == toOffset.x && fromOffset.y == toOffset.y &&
           fromOffset.z == toOffset.z)
         continue;
 
+      paired[p] = 1;
+      paired[q] = 1;
+
       const int3 toImage(fromOffset.x - toOffset.x, fromOffset.y - toOffset.y, fromOffset.z - toOffset.z);
 
-      const std::array<int, 3> indices = {baseIndices[0], baseIndices[1], baseIndices[2]};
       std::array<int3, 3> images{};
       std::array<double3, 3> centres{};
       for (int s = 0; s < 3; ++s)
@@ -1607,14 +2002,9 @@ void pairEdges(const double3x3 &unitCell, const std::vector<double> &radii, cons
 
       const double alongFrom = ordered[p].along;
       double alongTo = ordered[q].along;
-      bool spanned = true;
-      if (alongTo < alongFrom)
-      {
-        if (shape == Shape::Ellipse)
-          alongTo += 2.0 * kPi;
-        else
-          spanned = false;
-      }
+      const bool spanned = true;
+      if (wraps)
+        alongTo += 2.0 * kPi;
 
       const double3 toArcFrame = unitCell * double3(fromOffset);
 
@@ -1703,8 +2093,45 @@ void pairEdges(const double3x3 &unitCell, const std::vector<double> &radii, cons
       const double tangentLength = tangent.length();
       const double3 direction = tangentLength > 0.0 ? tangent / tangentLength : double3();
 
-      diagram.edges.emplace_back(fromVertex, toVertex, toImage, indices, images, clearance[static_cast<size_t>(narrowest)],
-                                 curve[static_cast<size_t>(narrowest)], direction, length, false);
+      arcPaths[static_cast<int>(diagram.edges.size())] =
+          std::vector<double3>(curve.begin(), curve.begin() + sampleCount + 1);
+
+      // Every site on the curve rather than the three that named it, as the vertex it leaves sees them, which is
+      // the frame the edge records them in.
+      const SKApolloniusVertex &start = diagram.vertices[static_cast<size_t>(fromVertex)];
+      std::vector<int> curveIndices;
+      std::vector<int3> curveImages;
+      for (int position : start.branches[static_cast<size_t>(ordered[p].branch)].sites)
+      {
+        curveIndices.push_back(start.siteIndices[static_cast<size_t>(position)]);
+        curveImages.push_back(start.siteImages[static_cast<size_t>(position)]);
+      }
+
+      diagram.edges.emplace_back(fromVertex, toVertex, toImage, curveIndices, curveImages,
+                                 clearance[static_cast<size_t>(narrowest)], curve[static_cast<size_t>(narrowest)],
+                                 direction, length, false);
+    }
+
+    // A branch left without an edge. Over the free region its arc runs into the spheres and ends there at a
+    // vertex of negative clearance, which is not in this diagram: the arc is clipped, as the arc of a triple with
+    // a single vertex is, and is counted with those. Over all of space nothing is clipped and the branch shows as
+    // the valence its vertex is short of.
+    if (region != SKApolloniusRegion::EntireSpace)
+    {
+      for (size_t p = 0; p < ordered.size(); ++p)
+      {
+        if (paired[p])
+          continue;
+        // an edge running outwards from the end of an open curve is not clipped but short of its far vertex
+        if (shape != Shape::Ellipse &&
+            ((p == 0 && !ordered[p].forward) || (p + 1 == ordered.size() && ordered[p].forward)))
+          continue;
+        ++diagram.verification.truncatedTriples;
+        diagram.verification.truncatedSheets += static_cast<int>(
+            diagram.vertices[static_cast<size_t>(ordered[p].vertex)]
+                .branches[static_cast<size_t>(ordered[p].branch)]
+                .sites.size());
+      }
     }
   }
 }
@@ -1713,14 +2140,9 @@ void recoverRings(const double3x3 &unitCell, const double3x3 &inverseCell, const
                   double maximumRadius, double emptyRadiusBound, bool allowNegativeRadius,
                   const SKApolloniusSiteGrid &grid,
                   const std::unordered_set<SKApolloniusSiteTuple, SKApolloniusSiteTupleHash> &candidateTriples,
-                  const std::map<SKApolloniusSiteTuple, std::vector<IncidentBranch>> &tripleLookup,
+                  std::unordered_set<SKApolloniusSiteTuple, SKApolloniusSiteTupleHash> &carriedTriples,
                   SKApolloniusDiagram &diagram, std::unordered_map<int, double> &ringTopClearance)
 {
-  double smallestRadius = std::numeric_limits<double>::max();
-  for (double radius : radii)
-    smallestRadius = std::min(smallestRadius, radius);
-  const double lowestClearance = allowNegativeRadius ? -smallestRadius : 0.0;
-
   const int bracketSamples = 192;
   const int traverseSamples = 96;
   const int bisectionSteps = 40;
@@ -1731,8 +2153,8 @@ void recoverRings(const double3x3 &unitCell, const double3x3 &inverseCell, const
 
   for (const SKApolloniusSiteTuple &key : ringCandidates)
   {
-    if (tripleLookup.find(key) != tripleLookup.end())
-      continue;
+    if (carriedTriples.find(key) != carriedTriples.end())
+      continue; // the curve already carries vertices
 
     std::vector<int> indices = {0, 0, 0};
     std::vector<int3> images = {int3(), int3(), int3()};
@@ -1751,120 +2173,342 @@ void recoverRings(const double3x3 &unitCell, const double3x3 &inverseCell, const
       tripleRadii[static_cast<size_t>(s)] = radii[static_cast<size_t>(indices[static_cast<size_t>(s)])];
     }
 
-    if (!SKApolloniusAlgebra::trisectorPointsAtClearance(centres, tripleRadii, emptyRadiusBound).empty())
-      continue;
+    // How deep the curve can go inside the sites is limited by its own three alone, each being tangent only
+    // as far as its own radius. Another site, however small, has no say in it.
+    const double smallestOfTriple = std::min(tripleRadii[0], std::min(tripleRadii[1], tripleRadii[2]));
+    double lowestClearance = allowNegativeRadius ? -smallestOfTriple : 0.0;
 
-    double firstPresent = 0.0;
-    double lastPresent = 0.0;
-    bool anyPresent = false;
-    for (int sample = 0; sample <= bracketSamples; ++sample)
-    {
-      const double clearance =
-          lowestClearance + (emptyRadiusBound - lowestClearance) * double(sample) / double(bracketSamples);
-      if (SKApolloniusAlgebra::trisectorPointsAtClearance(centres, tripleRadii, clearance).empty())
-        continue;
-      if (!anyPresent)
-        firstPresent = clearance;
-      lastPresent = clearance;
-      anyPresent = true;
-    }
-    if (!anyPresent)
-      continue;
-
-    double clearanceBelow =
-        std::max(lowestClearance, firstPresent - (emptyRadiusBound - lowestClearance) / double(bracketSamples));
-    double minimumClearance = firstPresent;
-    for (int step = 0; step < bisectionSteps; ++step)
-    {
-      const double middle = 0.5 * (clearanceBelow + minimumClearance);
-      if (SKApolloniusAlgebra::trisectorPointsAtClearance(centres, tripleRadii, middle).empty())
-        clearanceBelow = middle;
-      else
-        minimumClearance = middle;
-    }
-    double clearanceAbove = lastPresent + (emptyRadiusBound - lowestClearance) / double(bracketSamples);
-    double maximumClearance = lastPresent;
-    for (int step = 0; step < bisectionSteps; ++step)
-    {
-      const double middle = 0.5 * (maximumClearance + clearanceAbove);
-      if (SKApolloniusAlgebra::trisectorPointsAtClearance(centres, tripleRadii, middle).empty())
-        clearanceAbove = middle;
-      else
-        maximumClearance = middle;
-    }
-    if (maximumClearance <= minimumClearance)
-      continue;
-
-    bool intruded = false;
+    double minimumClearance = 0.0;
+    double maximumClearance = 0.0;
     double length = 0.0;
-    std::array<std::optional<double3>, 2> previousOnBranch = {std::nullopt, std::nullopt};
-    std::array<double3, 2> firstOnBranch = {double3(), double3()};
-    std::array<std::optional<double3>, 2> secondOnBranch = {std::nullopt, std::nullopt};
-    int sample = 0;
-    while (sample <= traverseSamples && !intruded)
+    double3 pinch(0.0, 0.0, 0.0);
+    double3 chord(0.0, 0.0, 0.0);
+    double3 onRing(0.0, 0.0, 0.0);
+
+    // Centres on one line: the trisector is a circle about the line, of one clearance all the way round. The
+    // sweep of the clearance below has nothing to hold on to there (the two linear conditions of a level are
+    // parallel, and a curve of one clearance has no band to bracket), and such a ring, the channel about a
+    // linear chain of three atoms that nothing cuts, was not found at all. It is walked by its angle instead.
+    const std::optional<SKApolloniusAlgebra::TrisectorCircle> circle =
+        SKApolloniusAlgebra::collinearTrisectorCircle(centres, tripleRadii);
+    if (circle)
     {
-      const double clearance =
-          minimumClearance + (maximumClearance - minimumClearance) * double(sample) / double(traverseSamples);
-      const std::vector<double3> points =
-          SKApolloniusAlgebra::trisectorPointsAtClearance(centres, tripleRadii, clearance);
-      size_t branch = 0;
-      while (branch < points.size() && !intruded)
+      if (circle->clearance < lowestClearance || circle->clearance > emptyRadiusBound)
+        continue;
+
+      const std::pair<double3, double3> frame = SKApolloniusAlgebra::sheetAngleFrame(circle->axis);
+      auto onCircle = [&](double angle) -> double3 {
+        return circle->centre + circle->radius * (std::cos(angle) * frame.first + std::sin(angle) * frame.second);
+      };
+      bool intruded = false;
+      for (int sample = 0; sample < 2 * traverseSamples && !intruded; ++sample)
       {
-        const double3 wrapped = unitCell * skFract(inverseCell * points[branch]);
-        grid.forEachNear(wrapped, std::max(0.0, clearance + maximumRadius),
+        const double angle = 2.0 * kPi * double(sample) / double(2 * traverseSamples);
+        const double3 wrapped = unitCell * skFract(inverseCell * onCircle(angle));
+        grid.forEachNear(wrapped, std::max(0.0, circle->clearance + maximumRadius),
                          [&](int j, const double3 &image, const int3 &) {
                            if ((wrapped - image).length() - radii[static_cast<size_t>(j)] <
-                               clearance - intrusionTolerance)
+                               circle->clearance - intrusionTolerance)
                              intruded = true;
                          });
-
-        if (previousOnBranch[branch])
-        {
-          length += (points[branch] - *previousOnBranch[branch]).length();
-          if (!secondOnBranch[branch])
-            secondOnBranch[branch] = points[branch];
-        }
-        else
-        {
-          firstOnBranch[branch] = points[branch];
-        }
-        previousOnBranch[branch] = points[branch];
-        ++branch;
       }
-      ++sample;
-    }
-    if (intruded)
-      continue;
+      if (intruded)
+        continue;
 
-    if (previousOnBranch[0] && previousOnBranch[1])
-    {
-      length += (*previousOnBranch[0] - *previousOnBranch[1]).length();
-      length += (firstOnBranch[0] - firstOnBranch[1]).length();
+      minimumClearance = circle->clearance;
+      maximumClearance = circle->clearance;
+      length = 2.0 * kPi * circle->radius;
+      pinch = onCircle(0.0);
+      onRing = pinch;
+      chord = frame.second; // the tangent of the circle at angle zero
     }
-
-    double3 pinch = previousOnBranch[0] ? firstOnBranch[0] : firstOnBranch[1];
-    double3 chord{};
-    if (previousOnBranch[0] && previousOnBranch[1])
+    else
     {
-      pinch = 0.5 * (firstOnBranch[0] + firstOnBranch[1]);
-      if (secondOnBranch[0] && secondOnBranch[1])
-        chord = *secondOnBranch[0] - *secondOnBranch[1];
+      // An open trisector reaches every clearance above its minimum, so if the curve still exists at the
+      // largest clearance any empty sphere can have, it is not closed and is not what is sought here.
+      if (!SKApolloniusAlgebra::trisectorPointsAtClearance(centres, tripleRadii, emptyRadiusBound).empty())
+        continue;
+
+      // Over the free region the sweep starts at a clearance of zero, which is the bottom of a ring only when
+      // the ring lies outside the spheres. A curve that is there at zero in two places goes on inside them:
+      // such a curve is followed all the way down, as an arc between two vertices is followed through its dip:
+      // it is a ring whose bottleneck is negative, which no probe passes, or, with a site intruding on the part
+      // inside the spheres, no ring at all.
+      if (!allowNegativeRadius &&
+          SKApolloniusAlgebra::trisectorPointsAtClearance(centres, tripleRadii, 0.0).size() == 2)
+      {
+        lowestClearance = -smallestOfTriple;
+      }
+
+      // Bracket the clearances the curve occupies. The discriminant of the level quadratic is a quadratic
+      // polynomial of the clearance (see 'trisectorLevel'), so three values of it give the interval in closed
+      // form. Looked for at evenly spaced clearances alone, a ring whose band of clearances is narrower than
+      // their spacing was not there at any of them and was dropped.
+      double firstPresent = 0.0;
+      double lastPresent = 0.0;
+      bool anyPresent = false;
+      bool bracketedInClosedForm = false;
+      {
+        const double low = lowestClearance;
+        const double high = emptyRadiusBound;
+        const double middle = 0.5 * (low + high);
+        const std::optional<SKApolloniusAlgebra::TrisectorLevel> atLow =
+            SKApolloniusAlgebra::trisectorLevel(centres, tripleRadii, low);
+        const std::optional<SKApolloniusAlgebra::TrisectorLevel> atMiddle =
+            SKApolloniusAlgebra::trisectorLevel(centres, tripleRadii, middle);
+        const std::optional<SKApolloniusAlgebra::TrisectorLevel> atHigh =
+            SKApolloniusAlgebra::trisectorLevel(centres, tripleRadii, high);
+        if (atLow && atMiddle && atHigh && high > low)
+        {
+          // the polynomial through the three values, in the clearance measured from the lower end
+          const double span = high - low;
+          const double firstSlope = (atMiddle->discriminant - atLow->discriminant) / (middle - low);
+          const double secondSlope = (atHigh->discriminant - atMiddle->discriminant) / (high - middle);
+          const double quadratic = (secondSlope - firstSlope) / span;
+          const double linear = firstSlope - quadratic * (middle - low);
+          const double constant = atLow->discriminant;
+          auto polynomial = [&](double t) -> double { return (quadratic * t + linear) * t + constant; };
+
+          std::vector<double> breaks = {0.0, span};
+          const double magnitude = std::max(std::abs(atLow->discriminant),
+                                            std::max(std::abs(atMiddle->discriminant), std::abs(atHigh->discriminant)));
+          if (std::abs(quadratic) * span * span > 1.0e-14 * magnitude)
+          {
+            const double inner = linear * linear - 4.0 * quadratic * constant;
+            if (inner >= 0.0)
+            {
+              // the root of larger magnitude first, the other from the product of the two
+              const double q = -0.5 * (linear + (linear < 0.0 ? -1.0 : 1.0) * std::sqrt(inner));
+              breaks.push_back(q / quadratic);
+              if (q != 0.0)
+                breaks.push_back(constant / q);
+            }
+          }
+          else if (linear != 0.0)
+          {
+            breaks.push_back(-constant / linear);
+          }
+          breaks.erase(std::remove_if(breaks.begin(), breaks.end(),
+                                      [&](double t) { return !(t >= 0.0 && t <= span); }),
+                       breaks.end());
+          std::sort(breaks.begin(), breaks.end());
+          for (size_t piece = 0; piece + 1 < breaks.size() && !anyPresent; ++piece)
+          {
+            if (!(breaks[piece + 1] > breaks[piece]))
+              continue;
+            const double inside = 0.5 * (breaks[piece] + breaks[piece + 1]);
+            if (polynomial(inside) < 0.0)
+              continue;
+            if (SKApolloniusAlgebra::trisectorPointsAtClearance(centres, tripleRadii, low + inside).empty())
+              continue;
+            firstPresent = low + inside;
+            lastPresent = low + inside;
+            anyPresent = true;
+            bracketedInClosedForm = true;
+          }
+        }
+      }
+      for (int sample = 0; sample <= bracketSamples && !bracketedInClosedForm; ++sample)
+      {
+        const double clearance =
+            lowestClearance + (emptyRadiusBound - lowestClearance) * double(sample) / double(bracketSamples);
+        if (SKApolloniusAlgebra::trisectorPointsAtClearance(centres, tripleRadii, clearance).empty())
+          continue;
+        if (!anyPresent)
+          firstPresent = clearance;
+        lastPresent = clearance;
+        anyPresent = true;
+      }
+      if (!anyPresent)
+        continue;
+
+      // Refine the two ends of that range. They are where the branches meet, so the lower end is the
+      // bottleneck of the ring and the upper end its widest point.
+      // (bracketed in closed form the curve is at one clearance inside its band, and the ends are sought from
+      // there to the ends of the whole range: the curve is not there at the largest clearance, as was asked above)
+      double clearanceBelow =
+          bracketedInClosedForm
+              ? lowestClearance
+              : std::max(lowestClearance,
+                         firstPresent - (emptyRadiusBound - lowestClearance) / double(bracketSamples));
+      minimumClearance = firstPresent;
+      for (int step = 0; step < bisectionSteps; ++step)
+      {
+        const double middle = 0.5 * (clearanceBelow + minimumClearance);
+        if (SKApolloniusAlgebra::trisectorPointsAtClearance(centres, tripleRadii, middle).empty())
+          clearanceBelow = middle;
+        else
+          minimumClearance = middle;
+      }
+      double clearanceAbove =
+          bracketedInClosedForm ? emptyRadiusBound
+                                : lastPresent + (emptyRadiusBound - lowestClearance) / double(bracketSamples);
+      maximumClearance = lastPresent;
+      for (int step = 0; step < bisectionSteps; ++step)
+      {
+        const double middle = 0.5 * (maximumClearance + clearanceAbove);
+        if (SKApolloniusAlgebra::trisectorPointsAtClearance(centres, tripleRadii, middle).empty())
+          clearanceAbove = middle;
+        else
+          maximumClearance = middle;
+      }
+      if (maximumClearance <= minimumClearance)
+        continue;
+
+      // Traverse the ring, on both branches, and reject it the moment any site is nearer than the
+      // clearance the three defining sites share.
+      bool intruded = false;
+      length = 0.0;
+      std::array<std::optional<double3>, 2> previousOnBranch = {std::nullopt, std::nullopt};
+      std::array<double3, 2> firstOnBranch = {double3(), double3()};
+      std::array<std::optional<double3>, 2> secondOnBranch = {std::nullopt, std::nullopt};
+      for (int sample = 0; sample <= traverseSamples && !intruded; ++sample)
+      {
+        const double clearance =
+            minimumClearance + (maximumClearance - minimumClearance) * double(sample) / double(traverseSamples);
+        const std::vector<double3> points =
+            SKApolloniusAlgebra::trisectorPointsAtClearance(centres, tripleRadii, clearance);
+        if (points.empty())
+          continue;
+
+        // Where the two branches have met the one point is on both of them. Taken as on the first alone, the
+        // second would start a sample late and be a sample behind from there on, and what is read off the two
+        // together at the same clearance, the pinch and the direction there, would come from two different
+        // clearances.
+        for (size_t branch = 0; branch < 2 && !intruded; ++branch)
+        {
+          const double3 &point = points[std::min(branch, points.size() - 1)];
+          const double3 wrapped = unitCell * skFract(inverseCell * point);
+          grid.forEachNear(wrapped, std::max(0.0, clearance + maximumRadius),
+                           [&](int j, const double3 &image, const int3 &) {
+                             if ((wrapped - image).length() - radii[static_cast<size_t>(j)] <
+                                 clearance - intrusionTolerance)
+                               intruded = true;
+                           });
+
+          if (previousOnBranch[branch])
+          {
+            length += (point - *previousOnBranch[branch]).length();
+            if (!secondOnBranch[branch])
+              secondOnBranch[branch] = point;
+          }
+          else
+          {
+            firstOnBranch[branch] = point;
+          }
+          previousOnBranch[branch] = point;
+        }
+      }
+      if (intruded)
+        continue;
+
+      // The two branches meet at both ends, so closing the ring joins their far ends to each other.
+      if (previousOnBranch[0] && previousOnBranch[1])
+      {
+        length += (*previousOnBranch[0] - *previousOnBranch[1]).length();
+        length += (firstOnBranch[0] - firstOnBranch[1]).length();
+      }
+
+      // The narrowest point of a ring is the pinch where its two branches meet, at the lowest clearance
+      // it reaches. The ring runs from one branch to the other through that point, so the chord between
+      // the branches just above the pinch is the direction it runs in there.
+      pinch = previousOnBranch[0] ? firstOnBranch[0] : firstOnBranch[1];
+      onRing = pinch;
+      if (previousOnBranch[0] && previousOnBranch[1])
+      {
+        pinch = 0.5 * (firstOnBranch[0] + firstOnBranch[1]);
+        if (secondOnBranch[0] && secondOnBranch[1])
+          chord = *secondOnBranch[0] - *secondOnBranch[1];
+      }
     }
     const double chordLength = chord.length();
 
+    // Further sites on the same curve make it the curve of every triple of them, and it is one ring. They are
+    // all tied with the three at any point of it, and the triples of them are then not to be tried again.
+    const double3 wrappedOnRing = unitCell * skFract(inverseCell * onRing);
+    const double3 wrapFractional = inverseCell * (wrappedOnRing - onRing);
+    const int3 wrap(static_cast<int>(std::llround(wrapFractional.x)), static_cast<int>(std::llround(wrapFractional.y)),
+                    static_cast<int>(std::llround(wrapFractional.z)));
+    std::vector<int> ringIndices(indices.begin(), indices.end());
+    std::vector<int3> ringImages(images.begin(), images.end());
+    std::vector<double3> ringCentres(centres.begin(), centres.end());
+    std::vector<double> ringRadii(tripleRadii.begin(), tripleRadii.end());
+    grid.forEachNear(wrappedOnRing, std::max(0.0, minimumClearance + maximumRadius) + intrusionTolerance,
+                     [&](int j, const double3 &image, const int3 &imageOffset) {
+                       if (std::abs((wrappedOnRing - image).length() - radii[static_cast<size_t>(j)] -
+                                    minimumClearance) > intrusionTolerance)
+                         return;
+                       const int3 inFrame(imageOffset.x - wrap.x, imageOffset.y - wrap.y, imageOffset.z - wrap.z);
+                       for (size_t s = 0; s < 3; ++s)
+                       {
+                         if (indices[s] == j && images[s].x == inFrame.x && images[s].y == inFrame.y &&
+                             images[s].z == inFrame.z)
+                           return;
+                       }
+                       ringCentres.push_back(grid.positions[static_cast<size_t>(j)] + unitCell * double3(inFrame));
+                       ringRadii.push_back(radii[static_cast<size_t>(j)]);
+                       if (!skOnCurveOf(ringCentres, ringRadii, 0, 1, 2, static_cast<int>(ringCentres.size()) - 1))
+                       {
+                         ringCentres.pop_back();
+                         ringRadii.pop_back();
+                         return;
+                       }
+                       ringIndices.push_back(j);
+                       ringImages.push_back(inFrame);
+                     });
+    if (ringIndices.size() > 3)
+    {
+      for (size_t first = 0; first < ringIndices.size(); ++first)
+      {
+        for (size_t second = first + 1; second < ringIndices.size(); ++second)
+        {
+          for (size_t third = second + 1; third < ringIndices.size(); ++third)
+          {
+            const std::vector<int> tripleIndices = {ringIndices[first], ringIndices[second], ringIndices[third]};
+            const std::vector<int3> tripleImages = {ringImages[first], ringImages[second], ringImages[third]};
+            carriedTriples.insert(skCanonicalTuple(tripleIndices, tripleImages, 3).first);
+          }
+        }
+      }
+
+      std::vector<double3> unitToSite;
+      for (const double3 &site : ringCentres)
+      {
+        unitToSite.push_back(skNormalize(onRing - site));
+      }
+      // the loop's direction at this point, for ordering the sites around it; the cross product vanishes when
+      // the three unit vectors are coplanar, and the loop's chord stands in then, as for the bottleneck tangent
+      // of an edge (a zero tangent would leave the order undecided)
+      double3 tangent = double3::cross(unitToSite[0] - unitToSite[1], unitToSite[1] - unitToSite[2]);
+      if (tangent.length() < 1.0e-10)
+        tangent = chord;
+      tangent = skNormalize(tangent);
+      std::vector<int> positions(ringIndices.size());
+      std::iota(positions.begin(), positions.end(), 0);
+      positions = skCyclicOrder(unitToSite, positions, tangent);
+      std::vector<int> orderedIndices;
+      std::vector<int3> orderedImages;
+      for (int position : positions)
+      {
+        orderedIndices.push_back(ringIndices[static_cast<size_t>(position)]);
+        orderedImages.push_back(ringImages[static_cast<size_t>(position)]);
+      }
+      ringIndices = std::move(orderedIndices);
+      ringImages = std::move(orderedImages);
+    }
+
     ringTopClearance[static_cast<int>(diagram.edges.size())] = maximumClearance;
-    diagram.edges.emplace_back(
-        std::numeric_limits<int>::max(), std::numeric_limits<int>::max(), int3(),
-        std::array<int, 3>{{indices[0], indices[1], indices[2]}},
-        std::array<int3, 3>{{images[0], images[1], images[2]}}, minimumClearance, pinch,
-        chordLength > 0.0 ? chord / chordLength : double3(), length, true);
+    diagram.edges.emplace_back(std::numeric_limits<int>::max(), std::numeric_limits<int>::max(), int3(), ringIndices,
+                               ringImages, minimumClearance, pinch,
+                               chordLength > 0.0 ? chord / chordLength : double3(), length, true);
     ++diagram.verification.vertexlessLoops;
   }
 }
 
-void assembleFacesAndCells(const double3x3 &unitCell, const std::vector<double> &radii,
-                           const SKApolloniusSiteGrid &grid, int siteCount,
-                           const std::unordered_map<int, double> &ringTopClearance, SKApolloniusDiagram &diagram)
+void assembleFacesAndCells(const double3x3 &unitCell, const double3x3 &inverseCell, const std::vector<double> &radii,
+                           double maximumRadius, const SKApolloniusSiteGrid &grid, int siteCount,
+                           const std::unordered_map<int, double> &ringTopClearance,
+                           const std::map<int, std::vector<double3>> &arcPaths, SKApolloniusDiagram &diagram)
 {
   auto faceKey = [](int owner, int other, const int3 &relativeImage) -> SKApolloniusSiteTuple {
     SKApolloniusSiteTuple key;
@@ -1881,34 +2525,38 @@ void assembleFacesAndCells(const double3x3 &unitCell, const std::vector<double> 
 
   for (size_t e = 0; e < diagram.edges.size(); ++e)
   {
+    // Only neighbours round an edge share a surface along it. With three sites every pair is that.
     const SKApolloniusEdge &edge = diagram.edges[e];
-    for (int s = 0; s < 3; ++s)
+    const int edgeSiteCount = static_cast<int>(edge.siteIndices.size());
+    for (int s = 0; s < edgeSiteCount; ++s)
     {
-      for (int o = 0; o < 3; ++o)
+      for (int o : {(s + 1) % edgeSiteCount, (s + edgeSiteCount - 1) % edgeSiteCount})
       {
-        if (s == o)
-          continue;
-        const int3 relative(skTripleGet(edge.siteImages, o).x - skTripleGet(edge.siteImages, s).x,
-                            skTripleGet(edge.siteImages, o).y - skTripleGet(edge.siteImages, s).y,
-                            skTripleGet(edge.siteImages, o).z - skTripleGet(edge.siteImages, s).z);
-        const SKApolloniusSiteTuple key =
-            faceKey(skTripleGet(edge.siteIndices, s), skTripleGet(edge.siteIndices, o), relative);
+        const int3 &imageS = edge.siteImages[static_cast<size_t>(s)];
+        const int3 &imageO = edge.siteImages[static_cast<size_t>(o)];
+        const int3 relative(imageO.x - imageS.x, imageO.y - imageS.y, imageO.z - imageS.z);
+        const int siteS = edge.siteIndices[static_cast<size_t>(s)];
+        const int siteO = edge.siteIndices[static_cast<size_t>(o)];
+        const SKApolloniusSiteTuple key = faceKey(siteS, siteO, relative);
         const auto existing = patchLookup.find(key);
         if (existing != patchLookup.end())
         {
-          patches[static_cast<size_t>(existing->second)].edges.push_back(
-              PatchEdge{static_cast<int>(e), s, o});
+          patches[static_cast<size_t>(existing->second)].edges.push_back(PatchEdge{static_cast<int>(e), s, o});
         }
         else
         {
           patchLookup[key] = static_cast<int>(patches.size());
-          patches.push_back(PrimitivePatch{skTripleGet(edge.siteIndices, s), skTripleGet(edge.siteIndices, o),
-                                           relative, {PatchEdge{static_cast<int>(e), s, o}}});
+          patches.push_back(PrimitivePatch{siteS, siteO, relative, {PatchEdge{static_cast<int>(e), s, o}}});
         }
       }
     }
   }
 
+  // A ring is a closed curve confined to the band of clearances it spans, and its own trisector is the
+  // only place on the surface where the third site is exactly as near, so the parts of the surface below
+  // and above that band each lie wholly on one side of the ring. The diagram keeps the side where the
+  // third site is the farther one, so testing that site just outside the band settles which side that is. With
+  // more sites on the curve every one of the others has to be the farther.
   auto ringBoundsOwnFace = [&](const PatchEdge &patchEdge) -> bool {
     const SKApolloniusEdge &ring = diagram.edges[static_cast<size_t>(patchEdge.edgeIndex)];
     const auto topIt = ringTopClearance.find(patchEdge.edgeIndex);
@@ -1916,113 +2564,321 @@ void assembleFacesAndCells(const double3x3 &unitCell, const std::vector<double> 
       return true;
     const double top = topIt->second;
 
-    const int thirdLocal = 3 - patchEdge.ownerLocal - patchEdge.otherLocal;
     auto centreOf = [&](int local) -> double3 {
-      return grid.positions[static_cast<size_t>(skTripleGet(ring.siteIndices, local))] +
-             unitCell * double3(skTripleGet(ring.siteImages, local));
+      return grid.positions[static_cast<size_t>(ring.siteIndices[static_cast<size_t>(local)])] +
+             unitCell * double3(ring.siteImages[static_cast<size_t>(local)]);
     };
-    const double3 thirdCentre = centreOf(thirdLocal);
-    const double thirdRadius = radii[static_cast<size_t>(skTripleGet(ring.siteIndices, thirdLocal))];
 
     const double margin = std::max(1.0e-6, 1.0e-3 * (top - ring.bottleneckRadius));
     for (double clearance : {ring.bottleneckRadius - margin, top + margin})
     {
       const auto point = SKApolloniusAlgebra::bisectorSheetPoint(
           centreOf(patchEdge.ownerLocal),
-          radii[static_cast<size_t>(skTripleGet(ring.siteIndices, patchEdge.ownerLocal))],
+          radii[static_cast<size_t>(ring.siteIndices[static_cast<size_t>(patchEdge.ownerLocal)])],
           centreOf(patchEdge.otherLocal),
-          radii[static_cast<size_t>(skTripleGet(ring.siteIndices, patchEdge.otherLocal))], clearance, 0.0);
+          radii[static_cast<size_t>(ring.siteIndices[static_cast<size_t>(patchEdge.otherLocal)])], clearance, 0.0);
       if (!point)
         continue;
-      if ((*point - thirdCentre).length() - thirdRadius > clearance)
+
+      bool kept = true;
+      for (int local = 0; local < static_cast<int>(ring.siteIndices.size()) && kept; ++local)
+      {
+        if (local == patchEdge.ownerLocal || local == patchEdge.otherLocal)
+          continue;
+        kept = (*point - centreOf(local)).length() -
+                   radii[static_cast<size_t>(ring.siteIndices[static_cast<size_t>(local)])] >
+               clearance;
+      }
+      if (kept)
         return false;
     }
     return true;
   };
 
-  for (const PrimitivePatch &patch : patches)
-  {
-    std::unordered_map<int, int> parent;
-    for (const PatchEdge &patchEdge : patch.edges)
+  // A surface lives in the frame of its owning site, and in that frame a corner is a vertex together with the
+  // lattice image it is seen in. Edges record their sites as seen from `from` where it stands and `to` at
+  // `toImage` from it, so the owner's own image is what is taken off both. Different images of one vertex are
+  // different corners, which a small or symmetric cell can put several of on one surface: read as one corner,
+  // they would join regions that do not meet and leave a closed face looking as if four edges met at a corner.
+  using FaceCorner = std::array<int64_t, 4>;
+  using CornerParents = std::map<FaceCorner, FaceCorner>;
+  auto cornersOf = [&](const PatchEdge &patchEdge) -> std::array<FaceCorner, 2> {
+    const SKApolloniusEdge &edge = diagram.edges[static_cast<size_t>(patchEdge.edgeIndex)];
+    const int3 &owner = edge.siteImages[static_cast<size_t>(patchEdge.ownerLocal)];
+    return std::array<FaceCorner, 2>{
+        {FaceCorner{{static_cast<int64_t>(edge.from), static_cast<int64_t>(-owner.x), static_cast<int64_t>(-owner.y),
+                     static_cast<int64_t>(-owner.z)}},
+         FaceCorner{{static_cast<int64_t>(edge.to), static_cast<int64_t>(edge.toImage.x - owner.x),
+                     static_cast<int64_t>(edge.toImage.y - owner.y),
+                     static_cast<int64_t>(edge.toImage.z - owner.z)}}}};
+  };
+  auto findCorner = [](CornerParents &parent, FaceCorner node) -> FaceCorner {
+    while (parent[node] != node)
     {
-      if (diagram.edges[static_cast<size_t>(patchEdge.edgeIndex)].isLoop)
-        continue;
-      const int from = diagram.edges[static_cast<size_t>(patchEdge.edgeIndex)].from;
-      const int to = diagram.edges[static_cast<size_t>(patchEdge.edgeIndex)].to;
-      if (parent.find(from) == parent.end())
-        parent[from] = from;
-      if (parent.find(to) == parent.end())
-        parent[to] = to;
+      parent[node] = parent[parent[node]];
+      node = parent[node];
     }
-    for (const PatchEdge &patchEdge : patch.edges)
+    return node;
+  };
+
+  // A region of a surface can have several boundaries with vertices on them, an outer rim and a hole bitten out of
+  // the middle, and those are not connected through any corner. On the surface laid flat a closed boundary is a
+  // loop, and a loop directly inside another bounds the same region exactly when the surface between them is in
+  // the diagram, which a point just outside the inner one settles.
+  //
+  // A boundary that does not close, cut off by the free region, has no inside to speak of and is left as it is.
+  auto joinLoopsOfOneRegion = [&](const PrimitivePatch &patch, CornerParents &parent) {
+    std::map<FaceCorner, std::vector<size_t>> edgesOfComponent;
+    for (size_t e = 0; e < patch.edges.size(); ++e)
     {
-      if (diagram.edges[static_cast<size_t>(patchEdge.edgeIndex)].isLoop)
+      if (!diagram.edges[static_cast<size_t>(patch.edges[e].edgeIndex)].isLoop)
+        edgesOfComponent[findCorner(parent, cornersOf(patch.edges[e])[0])].push_back(e);
+    }
+    if (edgesOfComponent.size() < 2)
+      return;
+
+    const double3 ownerCentre = grid.positions[static_cast<size_t>(patch.owner)];
+    const double3 otherCentre = grid.positions[static_cast<size_t>(patch.other)] + unitCell * double3(patch.relativeImage);
+    const double ownerRadius = radii[static_cast<size_t>(patch.owner)];
+    const double otherRadius = radii[static_cast<size_t>(patch.other)];
+
+    struct Loop
+    {
+      FaceCorner member{};
+      std::vector<double2> outline;
+      std::vector<size_t> arcMiddles; // samples in the middle of an arc, where the curve has no corner
+      double area = 0.0;
+    };
+    std::vector<Loop> loops;
+    for (const auto &component : edgesOfComponent)
+    {
+      const FaceCorner &root = component.first;
+      const std::vector<size_t> &members = component.second;
+
+      // Each corner of a closed boundary is met by two of its edges, so walking from one comes back to it.
+      std::map<FaceCorner, std::vector<size_t>> atCorner;
+      for (size_t e : members)
+      {
+        for (const FaceCorner &corner : cornersOf(patch.edges[e]))
+          atCorner[corner].push_back(e);
+      }
+      bool closed = true;
+      for (const auto &meeting : atCorner)
+        closed = closed && meeting.second.size() == 2;
+      if (!closed)
         continue;
-      const int left = skFindMapParent(parent, diagram.edges[static_cast<size_t>(patchEdge.edgeIndex)].from);
-      const int right = skFindMapParent(parent, diagram.edges[static_cast<size_t>(patchEdge.edgeIndex)].to);
+
+      Loop loop;
+      loop.member = root;
+      std::set<size_t> walked;
+      FaceCorner corner = cornersOf(patch.edges[members.front()])[0];
+      for (size_t step = 0; step < members.size(); ++step)
+      {
+        const std::vector<size_t> &meeting = atCorner[corner];
+        const size_t e = (walked.find(meeting[0]) != walked.end()) ? meeting[1] : meeting[0];
+        if (!walked.insert(e).second)
+          break;
+        const PatchEdge &patchEdge = patch.edges[e];
+        const std::array<FaceCorner, 2> corners = cornersOf(patchEdge);
+        const bool forwards = corners[0] == corner;
+        const int3 &owner =
+            diagram.edges[static_cast<size_t>(patchEdge.edgeIndex)].siteImages[static_cast<size_t>(patchEdge.ownerLocal)];
+        const double3 toOwner = unitCell * double3(owner);
+        std::vector<double3> path = arcPaths.at(patchEdge.edgeIndex);
+        if (!forwards)
+          std::reverse(path.begin(), path.end());
+        loop.arcMiddles.push_back(loop.outline.size() + path.size() / 2);
+        for (size_t sample = 0; sample + 1 < path.size(); ++sample)
+        {
+          loop.outline.push_back(SKApolloniusAlgebra::flattenedOnSheet(ownerCentre, ownerRadius, otherCentre,
+                                                                      otherRadius, path[sample] - toOwner));
+        }
+        corner = forwards ? corners[1] : corners[0];
+      }
+      for (size_t i = 0; i < loop.outline.size(); ++i)
+      {
+        const double2 &a = loop.outline[i];
+        const double2 &b = loop.outline[(i + 1) % loop.outline.size()];
+        loop.area += 0.5 * (a.x * b.y - a.y * b.x);
+      }
+      loop.area = std::abs(loop.area);
+      loops.push_back(std::move(loop));
+    }
+
+    auto inside = [](const std::vector<double2> &outline, const double2 &point) -> bool {
+      bool in = false;
+      for (size_t i = 0, j = outline.size() - 1; i < outline.size(); j = i++)
+      {
+        if ((outline[i].y > point.y) != (outline[j].y > point.y) &&
+            point.x < outline[i].x + (outline[j].x - outline[i].x) * (point.y - outline[i].y) /
+                                         (outline[j].y - outline[i].y))
+          in = !in;
+      }
+      return in;
+    };
+
+    for (const Loop &hole : loops)
+    {
+      // The smallest of the loops holding this one is the one directly around it.
+      const Loop *around = nullptr;
+      for (const Loop &candidate : loops)
+      {
+        if (&candidate != &hole && candidate.area > hole.area && inside(candidate.outline, hole.outline.front()) &&
+            (around == nullptr || candidate.area < around->area))
+          around = &candidate;
+      }
+      if (around == nullptr)
+        continue;
+
+      // Off the loop on the side away from its inside, from where it runs longest between samples. The start has to
+      // be a sample, which is on the curve; the outline between two samples cuts inside a curved hole by more than
+      // a small step off it, so that a point just outside the outline there may still be in the hole.
+      const size_t count = hole.outline.size();
+      size_t longest = count;
+      double longestLength = 0.0;
+      for (size_t i : hole.arcMiddles)
+      {
+        const double2 chord = hole.outline[(i + 1) % count] - hole.outline[(i + count - 1) % count];
+        const double stretch = std::sqrt(double2::dot(chord, chord));
+        if (stretch > longestLength)
+        {
+          longestLength = stretch;
+          longest = i;
+        }
+      }
+      if (longest == count)
+        continue;
+      const double2 &onLoop = hole.outline[longest];
+      const double2 chord = hole.outline[(longest + 1) % count] - hole.outline[(longest + count - 1) % count];
+      const double stepOff = std::min(1.0e-4, 0.25 * longestLength);
+      const double2 normal(-chord.y * stepOff / longestLength, chord.x * stepOff / longestLength);
+      double2 outside = onLoop + normal;
+      if (inside(hole.outline, outside))
+        outside = onLoop - normal;
+
+      const double height = std::sqrt(double2::dot(outside, outside));
+      const double apex = 0.5 * ((otherCentre - ownerCentre).length() - ownerRadius - otherRadius);
+      const double clearance = apex + height;
+      const std::optional<double3> point = SKApolloniusAlgebra::bisectorSheetPoint(
+          ownerCentre, ownerRadius, otherCentre, otherRadius, clearance, std::atan2(outside.y, outside.x));
+      if (!point)
+        continue;
+
+      const double3 wrapped = unitCell * skFract(inverseCell * (*point));
+      bool kept = true;
+      grid.forEachNear(wrapped, std::max(0.0, clearance + maximumRadius),
+                       [&](int j, const double3 &image, const int3 &) {
+                         if ((wrapped - image).length() - radii[static_cast<size_t>(j)] < clearance - 1.0e-9)
+                           kept = false;
+                       });
+      if (!kept)
+        continue;
+
+      const FaceCorner left = findCorner(parent, hole.member);
+      const FaceCorner right = findCorner(parent, around->member);
       if (left != right)
         parent[left] = right;
     }
+  };
 
-    std::unordered_map<int, int> componentFace;
+  // Per face, how many of its edges meet each of its corners, kept alongside the faces because only here is it
+  // known which of an edge's sites the face belongs to. An edge whose sites are images of one another can lie on
+  // the same surface twice, in two different lifts.
+  std::vector<std::map<FaceCorner, int>> cornerDegrees;
+
+  for (const PrimitivePatch &patch : patches)
+  {
+    CornerParents parent;
     for (const PatchEdge &patchEdge : patch.edges)
     {
       if (diagram.edges[static_cast<size_t>(patchEdge.edgeIndex)].isLoop)
         continue;
-      const int root = skFindMapParent(parent, diagram.edges[static_cast<size_t>(patchEdge.edgeIndex)].from);
-      const auto existing = componentFace.find(root);
-      if (existing != componentFace.end())
-      {
-        diagram.faces[static_cast<size_t>(existing->second)].edgeIndices.push_back(patchEdge.edgeIndex);
-      }
-      else
-      {
-        componentFace[root] = static_cast<int>(diagram.faces.size());
-        diagram.faces.emplace_back(patch.owner, patch.other, patch.relativeImage,
-                                   std::vector<int>{patchEdge.edgeIndex}, false);
-      }
+      for (const FaceCorner &corner : cornersOf(patchEdge))
+        parent.emplace(corner, corner);
     }
+    for (const PatchEdge &patchEdge : patch.edges)
+    {
+      if (diagram.edges[static_cast<size_t>(patchEdge.edgeIndex)].isLoop)
+        continue;
+      const std::array<FaceCorner, 2> corners = cornersOf(patchEdge);
+      const FaceCorner left = findCorner(parent, corners[0]);
+      const FaceCorner right = findCorner(parent, corners[1]);
+      if (left != right)
+        parent[left] = right;
+    }
+    joinLoopsOfOneRegion(patch, parent);
+
+    std::map<FaceCorner, int> componentFace;
+    for (const PatchEdge &patchEdge : patch.edges)
+    {
+      if (diagram.edges[static_cast<size_t>(patchEdge.edgeIndex)].isLoop)
+        continue;
+      const std::array<FaceCorner, 2> corners = cornersOf(patchEdge);
+      const FaceCorner root = findCorner(parent, corners[0]);
+      const auto inserted = componentFace.emplace(root, static_cast<int>(diagram.faces.size()));
+      if (inserted.second)
+      {
+        diagram.faces.emplace_back(patch.owner, patch.other, patch.relativeImage, std::vector<int>{}, false);
+        cornerDegrees.emplace_back();
+      }
+      const size_t face = static_cast<size_t>(inserted.first->second);
+      diagram.faces[face].edgeIndices.push_back(patchEdge.edgeIndex);
+      for (const FaceCorner &corner : corners)
+        ++cornerDegrees[face][corner];
+    }
+
+    // A region bounded by rings alone: the annulus between an outer ring and a hole in it, with no vertex on
+    // either. Each of its rings has the surface beyond it in the diagram on one side, so none bounds a face of its
+    // own, and with no face of vertices to be put on each was given one all the same: two faces for the one
+    // region, and Euler's formula one over.
+    int faceOfRingsAlone = -1;
+    int ringsOnThatFace = 0;
 
     for (const PatchEdge &patchEdge : patch.edges)
     {
       if (!diagram.edges[static_cast<size_t>(patchEdge.edgeIndex)].isLoop)
         continue;
 
-      if (!componentFace.empty() && !ringBoundsOwnFace(patchEdge))
+      const bool boundsOwnFace = ringBoundsOwnFace(patchEdge);
+      if (componentFace.empty() && !boundsOwnFace)
       {
+        if (faceOfRingsAlone < 0)
+        {
+          faceOfRingsAlone = static_cast<int>(diagram.faces.size());
+          diagram.faces.emplace_back(patch.owner, patch.other, patch.relativeImage, std::vector<int>{}, true);
+          cornerDegrees.emplace_back();
+        }
+        diagram.faces[static_cast<size_t>(faceOfRingsAlone)].edgeIndices.push_back(patchEdge.edgeIndex);
+        // Three rings are one region with two holes; with four they could as well be two annuli, which has not
+        // been seen and is counted rather than guessed at.
+        if (++ringsOnThatFace == 4)
+          ++diagram.verification.ringsOfUncertainFace;
+        continue;
+      }
+
+      if (!componentFace.empty() && !boundsOwnFace)
+      {
+        // A hole belongs to the region around it. Deciding which region that is only takes work when the
+        // surface carries several; that has not been seen, and rather than guess it is counted.
         if (componentFace.size() > 1)
           ++diagram.verification.ringsOfUncertainFace;
-        int host = componentFace.begin()->second;
-        int hostKey = componentFace.begin()->first;
-        for (const auto &entry : componentFace)
-        {
-          if (entry.first < hostKey)
-          {
-            hostKey = entry.first;
-            host = entry.second;
-          }
-        }
-        diagram.faces[static_cast<size_t>(host)].edgeIndices.push_back(patchEdge.edgeIndex);
+        diagram.faces[static_cast<size_t>(componentFace.begin()->second)].edgeIndices.push_back(patchEdge.edgeIndex);
         continue;
       }
 
       diagram.faces.emplace_back(patch.owner, patch.other, patch.relativeImage,
                                  std::vector<int>{patchEdge.edgeIndex}, true);
+      cornerDegrees.emplace_back();
     }
   }
 
+  // A patch closes when every corner on its boundary is met by exactly two of its edges. A ring carries no
+  // vertex, so it neither satisfies nor violates that condition, and a face bounded only by rings is closed
+  // by construction.
   for (size_t f = 0; f < diagram.faces.size(); ++f)
   {
-    std::unordered_map<int, int> incidence;
-    for (int e : diagram.faces[f].edgeIndices)
-    {
-      if (diagram.edges[static_cast<size_t>(e)].isLoop)
-        continue;
-      ++incidence[diagram.edges[static_cast<size_t>(e)].from];
-      ++incidence[diagram.edges[static_cast<size_t>(e)].to];
-    }
     diagram.faces[f].isClosed = !diagram.faces[f].edgeIndices.empty();
-    for (const auto &entry : incidence)
+    for (const auto &entry : cornerDegrees[f])
     {
       if (entry.second != 2)
         diagram.faces[f].isClosed = false;
@@ -2044,7 +2900,11 @@ void assembleFacesAndCells(const double3x3 &unitCell, const std::vector<double> 
   for (size_t v = 0; v < diagram.vertices.size(); ++v)
   {
     for (int site : diagram.vertices[v].siteIndices)
+    {
       diagram.cells[static_cast<size_t>(site)].vertexIndices.push_back(static_cast<int>(v));
+      // a site with a vertex has a cell, also where every face of it was clipped away with its arcs
+      diagram.cells[static_cast<size_t>(site)].isEmpty = false;
+    }
   }
   for (size_t i = 0; i < diagram.cells.size(); ++i)
   {
@@ -2073,8 +2933,11 @@ void verifyDiagram(const double3x3 &unitCell, const double3x3 &inverseCell, cons
   diagram.verification.vertexCount = static_cast<int>(diagram.vertices.size());
   for (size_t v = 0; v < diagram.vertices.size(); ++v)
   {
-    if (valence[v] == static_cast<int>(diagram.vertices[v].branches.size()))
+    const int branches = static_cast<int>(diagram.vertices[v].branches.size());
+    if (valence[v] == branches)
       ++diagram.verification.verticesOfFullValence;
+    if (valence[v] < branches)
+      diagram.verification.branchesWithoutEdge += branches - valence[v];
   }
 
   std::vector<double3> mergedPositions;
@@ -2165,4 +3028,23 @@ std::optional<SKApolloniusTangentSphere> skApolloniusTrisectorPoint(const std::a
     }
   }
   return best;
+}
+
+std::vector<int> skApolloniusCoincidentGroups(const double3x3 &unitCell, const double3x3 &inverseCell,
+                                              const double3 &perpendicularWidths,
+                                              const std::vector<double3> &positions, double tolerance)
+{
+  return skCoincidentGroups(unitCell, inverseCell, perpendicularWidths, positions, tolerance);
+}
+
+bool skApolloniusOnCurveOf(const std::vector<double3> &centres, const std::vector<double> &radii, int i, int j, int k,
+                           int m)
+{
+  return skOnCurveOf(centres, radii, i, j, k, m);
+}
+
+std::vector<int> skApolloniusCyclicOrder(const std::vector<double3> &unitToSite, std::vector<int> sites,
+                                         const double3 &direction)
+{
+  return skCyclicOrder(unitToSite, std::move(sites), direction);
 }

@@ -23,6 +23,7 @@
 #include "rkstring.h"
 #include <iostream>
 #include <cassert>
+#include <algorithm>
 #include "skpointgroup.h"
 
 SKSpaceGroupSetting::SKSpaceGroupSetting(int64_t number, int64_t spaceGroupNumber, int64_t order, char ext, RKString qualifier, RKString HM, RKString Hall,
@@ -110,26 +111,16 @@ SKIntegerSymmetryOperationSet SKSpaceGroupSetting::fullSeitzMatrices() const
   return SKIntegerSymmetryOperationSet(SKSeitzIntegerMatrix::SeitzMatrices(_encodedSeitz));
 }
 
+// The rotation parts of the setting's operations, each once and with a zero translation: the point-group
+// operations in the setting's basis (48 for F d -3 m, whose 192 operations are these times the 4 centring
+// translations). It used to return the full operations, translations included, under this name.
 std::vector<SKSeitzIntegerMatrix> SKSpaceGroupSetting::SeitzMatricesWithoutTranslation() const
 {
-  assert(_encodedSeitz.size() % 3 == 0);
-  assert(_encodedSeitz.size()>0);
-
-  // As with fullSeitzMatrices(): _encodedSeitz already carries the full group, including
-  // the inversion copies, so they must not be generated a second time here.
-  size_t m = _encodedSeitz.size()/3;
-
-  std::vector<SKSeitzIntegerMatrix> matrices = std::vector<SKSeitzIntegerMatrix>();
-  matrices.resize(m);
-
-  for(size_t i=0;i<m;i++)
+  std::vector<SKSeitzIntegerMatrix> rotations{};
+  for(const SKSeitzIntegerMatrix& operation: SKSeitzIntegerMatrix::SeitzMatrices(_encodedSeitz))
   {
-    char x = _encodedSeitz[3 * i];
-    char y = _encodedSeitz[3 * i + 1];
-    char z = _encodedSeitz[3 * i + 2];
-
-    matrices[i] = SKSeitzIntegerMatrix(x,y,z);
+    const SKSeitzIntegerMatrix rotation(operation.rotation, int3(0, 0, 0));
+    if(std::find(rotations.begin(), rotations.end(), rotation) == rotations.end()) rotations.push_back(rotation);
   }
-
-  return matrices;
+  return rotations;
 }

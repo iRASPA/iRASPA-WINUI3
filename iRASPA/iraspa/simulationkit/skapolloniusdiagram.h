@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -20,15 +21,19 @@
 // Candidate quadruples come from radical-diagram (SKVoronoi) adjacency and are certified by an
 // exhaustive subdivision sweep.
 
-/// One edge leaving a vertex: the triple of the vertex's sites whose trisector it runs along, named by
-/// position in the vertex's site list, and the direction it sets off in.
+/// One edge leaving a vertex: the vertex's sites whose common curve it runs along, named by position in the
+/// vertex's site list, and the direction it sets off in. That is three sites in the general case. It is more
+/// where further sites stay at the same clearance along the whole of the curve rather than only at the vertex,
+/// as the four corners of the square round a line of a cubic lattice do, and every triple of them then names the
+/// one curve. They are kept in cyclic order round `direction`, in which neighbours are the sites whose cells meet
+/// along the edge; sites that are not neighbours touch only along it and share no face.
 struct SKApolloniusBranch
 {
-  std::array<int, 3> sites{{0, 0, 0}};
+  std::vector<int> sites;
   double3 direction{};
 
   SKApolloniusBranch() = default;
-  SKApolloniusBranch(const std::array<int, 3> &sitesValue, const double3 &directionValue)
+  SKApolloniusBranch(const std::vector<int> &sitesValue, const double3 &directionValue)
       : sites(sitesValue), direction(directionValue)
   {
   }
@@ -52,14 +57,16 @@ struct SKApolloniusVertex
   }
 };
 
-/// An edge: the arc of the trisector curve of three sites running between two vertices (or a closed loop).
+/// An edge: the arc of the trisector curve of three or more sites running between two vertices (or a closed
+/// loop). Each geometric arc is one edge, however many sites lie on its curve; those sites are in cyclic order
+/// round it, as on `SKApolloniusBranch`.
 struct SKApolloniusEdge
 {
   int from = 0;
   int to = 0;
   int3 toImage{};
-  std::array<int, 3> siteIndices{{0, 0, 0}};
-  std::array<int3, 3> siteImages{};
+  std::vector<int> siteIndices;
+  std::vector<int3> siteImages; // images as seen from `from`
   double bottleneckRadius = 0.0;
   double3 bottleneckPosition{};
   double3 bottleneckDirection{};
@@ -67,8 +74,8 @@ struct SKApolloniusEdge
   bool isLoop = false;
 
   SKApolloniusEdge() = default;
-  SKApolloniusEdge(int fromValue, int toValue, const int3 &toImageValue, const std::array<int, 3> &siteIndicesValue,
-                   const std::array<int3, 3> &siteImagesValue, double bottleneckRadiusValue,
+  SKApolloniusEdge(int fromValue, int toValue, const int3 &toImageValue, const std::vector<int> &siteIndicesValue,
+                   const std::vector<int3> &siteImagesValue, double bottleneckRadiusValue,
                    const double3 &bottleneckPositionValue, const double3 &bottleneckDirectionValue, double lengthValue,
                    bool isLoopValue)
       : from(fromValue), to(toValue), toImage(toImageValue), siteIndices(siteIndicesValue), siteImages(siteImagesValue),
@@ -142,9 +149,17 @@ struct SKApolloniusDiagram
   {
     int vertexCount = 0;
     int verticesOfFullValence = 0;
+    /// Triples that could not be paired along their trisector. Over `EntireSpace` that includes a triple
+    /// carrying a single vertex: nothing is clipped there, so an arc with one end found is an arc whose
+    /// other end was missed.
     int unpairedTriples = 0;
+    /// Arcs clipped by the boundary of the free region; none over all of space.
     int truncatedTriples = 0;
-    int overpairedTriples = 0;
+    /// Branches of vertices that carry no edge, over all vertices. Each clipped arc accounts for one of them, the
+    /// branch of the vertex at its surviving end; any beyond those is an edge that is missing.
+    int branchesWithoutEdge = 0;
+    /// Bisector sheets the clipped arcs border, one per neighbouring pair of sites.
+    int truncatedSheets = 0;
     int coincidentVertices = 0;
     int unclosedFaces = 0;
     int vertexlessLoops = 0;
@@ -153,15 +168,19 @@ struct SKApolloniusDiagram
     int degenerateVertices = 0;
     int ambiguousBranches = 0;
     int unsampledArcs = 0;
+    /// The spheres cover the whole of the crystal, so there is no free space for a diagram of it to describe.
+    /// Read off the radical cells, which is exact, and it is what makes a diagram with no vertex a complete one.
+    bool solidThroughout = false;
 
     Verification() = default;
 
-    /// True when the complex closes as far as the free region allows.
+    /// True when the complex closes as far as the free region allows. The branches are counted against the
+    /// clipped arcs, one for one.
     bool isComplete() const
     {
-      return vertexCount > 0 && coincidentVertices == 0 && ambiguousBranches == 0 && unpairedTriples == 0 &&
-             overpairedTriples == 0 && unsampledArcs == 0 &&
-             verticesOfFullValence + truncatedTriples >= vertexCount && unclosedFaces <= 3 * truncatedTriples;
+      return (vertexCount > 0 || solidThroughout) && coincidentVertices == 0 && ambiguousBranches == 0 &&
+             unpairedTriples == 0 && unsampledArcs == 0 && branchesWithoutEdge <= truncatedTriples &&
+             unclosedFaces <= truncatedSheets;
     }
   };
 
@@ -181,18 +200,20 @@ struct SKApolloniusDiagram
   {
   }
 
-  /// Radius of the largest sphere that fits anywhere (deepest vertex).
+  /// Radius of the largest sphere that fits anywhere (deepest vertex). The radius and the position describe
+  /// the same vertex, the one of largest radius, whatever its sign: in the diagram of the entire space the radii
+  /// are negative inside the spheres.
   double largestEmptySphereRadius() const
   {
-    double maximum = 0.0;
+    double maximum = std::numeric_limits<double>::lowest();
     for (const SKApolloniusVertex &vertex : vertices)
       maximum = std::max(maximum, vertex.radius);
-    return maximum;
+    return vertices.empty() ? 0.0 : maximum;
   }
 
   double3 largestEmptySpherePosition() const
   {
-    double maximum = -1.0;
+    double maximum = std::numeric_limits<double>::lowest();
     double3 position{};
     for (const SKApolloniusVertex &vertex : vertices)
     {
@@ -219,3 +240,20 @@ std::optional<SKApolloniusTangentSphere> skApolloniusTrisectorPoint(const std::a
                                                                     const std::array<double, 3> &radii,
                                                                     const double3 &from, const double3 &to, double t,
                                                                     bool allowNegativeRadius = false);
+
+/// The representative of the group of coincident positions each position belongs to (positions within
+/// `tolerance` of each other, modulo the cell, taken transitively); a position alone in its group is its own.
+/// Exposed for testing.
+std::vector<int> skApolloniusCoincidentGroups(const double3x3 &unitCell, const double3x3 &inverseCell,
+                                              const double3 &perpendicularWidths,
+                                              const std::vector<double3> &positions, double tolerance);
+
+/// Whether site m, tangent where sites i, j and k are, lies on their trisector curve all along it. Exposed for
+/// testing.
+bool skApolloniusOnCurveOf(const std::vector<double3> &centres, const std::vector<double> &radii, int i, int j, int k,
+                           int m);
+
+/// The sites on one curve in cyclic order round `direction`, from their unit directions at a point of it. Exposed
+/// for testing.
+std::vector<int> skApolloniusCyclicOrder(const std::vector<double3> &unitToSite, std::vector<int> sites,
+                                         const double3 &direction);

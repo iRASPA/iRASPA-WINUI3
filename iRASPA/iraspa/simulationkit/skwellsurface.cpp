@@ -303,9 +303,11 @@ std::vector<float4> SKWellSurface::removeFilamentSpecks(const std::vector<float4
     return r;
   };
 
-  // A vertex on the face x = 1 is the same point as its twin on x = 0.
+  // A vertex on the face x = 1 is the same point as its twin on x = 0, and so is one that the refinement
+  // carried out of the cell altogether: the coordinate is wrapped into the cell before it is quantized.
   auto quantize = [](float x) {
-    const int32_t r = static_cast<int32_t>(std::lround(double(x) * 1048576.0));
+    const double wrapped = double(x) - std::floor(double(x));
+    const int32_t r = static_cast<int32_t>(std::lround(wrapped * 1048576.0));
     return r == 1048576 ? 0 : r;
   };
 
@@ -339,16 +341,24 @@ std::vector<float4> SKWellSurface::removeFilamentSpecks(const std::vector<float4
     }
   }
 
+  // The edge from one fractional corner to another, by the nearest image, in Cartesian terms. A triangle
+  // straddling a face of the cell can have corners on both sides of it, and an edge taken between two of
+  // them as they stand runs the length of the cell.
+  auto nearestImageEdge = [&unitCell](const float4 &a, const float4 &b) {
+    double3 d(double(b.x) - double(a.x), double(b.y) - double(a.y), double(b.z) - double(a.z));
+    d.x -= std::rint(d.x);
+    d.y -= std::rint(d.y);
+    d.z -= std::rint(d.z);
+    return unitCell * d;
+  };
+
   std::unordered_map<size_t, double> area;
   for (size_t t = 0; t < triangles; ++t)
   {
-    double3 corners[3];
-    for (size_t v = 0; v < 3; ++v)
-    {
-      const float4 &p = triangleData[9 * t + 3 * v];
-      corners[v] = unitCell * double3(double(p.x), double(p.y), double(p.z));
-    }
-    area[findRoot(t)] += 0.5 * double3::cross(corners[1] - corners[0], corners[2] - corners[0]).length();
+    const float4 &p0 = triangleData[9 * t];
+    const float4 &p1 = triangleData[9 * t + 3];
+    const float4 &p2 = triangleData[9 * t + 6];
+    area[findRoot(t)] += 0.5 * double3::cross(nearestImageEdge(p0, p1), nearestImageEdge(p0, p2)).length();
   }
 
   std::vector<size_t> kept;

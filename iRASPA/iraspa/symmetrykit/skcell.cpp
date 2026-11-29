@@ -28,6 +28,55 @@
 #include <cmath>
 #include <cmath>
 
+namespace
+{
+// Exact 0 and 1 for right angles: cos(pi/2) is 6e-17 in floating point, sin(pi/2 - pi/2) is exactly 0
+// (raspa3 'double3x3::cosCellAngle' / 'sinCellAngle').
+double skCosCellAngle(double angle) { return std::sin(0.5 * M_PI - angle); }
+double skSinCellAngle(double angle) { return std::cos(0.5 * M_PI - angle); }
+
+// The cell with a along x and b in the xy-plane (raspa3 'double3x3::fromCellParameters').
+double3x3 skCellFromParameters(double a, double b, double c, double alpha, double beta, double gamma)
+{
+  const double cosAlpha = skCosCellAngle(alpha);
+  const double cosBeta = skCosCellAngle(beta);
+  const double cosGamma = skCosCellAngle(gamma);
+  const double sinGamma = skSinCellAngle(gamma);
+
+  const double temp = (cosAlpha - cosGamma * cosBeta) / sinGamma;
+  const double3 v1(a, 0.0, 0.0);
+  const double3 v2(b * cosGamma, b * sinGamma, 0.0);
+  const double3 v3(c * cosBeta, c * temp, c * std::sqrt(std::max(0.0, 1.0 - cosBeta * cosBeta - temp * temp)));
+  return double3x3(v1, v2, v3);
+}
+
+// The transformation that takes the canonical frame of skCellFromParameters (a along x, b in the xy-plane)
+// to the frame the cell is actually in: the identity for a cell in the canonical frame (kept exactly, so that its
+// zeros stay exact), otherwise the cell times the inverse of its canonical form. Axes rebuilt from new lattice
+// parameters are carried over with it, so that a rotated cell keeps its orientation.
+double3x3 skCellOrientation(const SKCell& cell)
+{
+  const double3x3 unitCell = cell.unitCell();
+  // only a triangular cell with a positive diagonal is the canonical form: a triangular one with a negative diagonal
+  // entry is rotated (by 180 degrees about an axis) or left-handed, and keeps that orientation through the product
+  if (unitCell.ay == 0.0 && unitCell.az == 0.0 && unitCell.bz == 0.0 && unitCell.ax > 0.0 && unitCell.by > 0.0 &&
+      unitCell.cz > 0.0)
+  {
+    return double3x3(double3(1.0, 0.0, 0.0), double3(0.0, 1.0, 0.0), double3(0.0, 0.0, 1.0));
+  }
+  return unitCell *
+         skCellFromParameters(cell.a(), cell.b(), cell.c(), cell.alpha(), cell.beta(), cell.gamma()).inverse();
+}
+
+// An axis brought to a length. An axis of no length has no direction to keep, and takes the given one (the ratio
+// of the lengths was a division by zero, and the cell not a number).
+double3 skScaledAxis(const double3& axis, double length, const double3& fallback)
+{
+  const double current = axis.length();
+  return current > 0.0 ? (length / current) * axis : length * fallback;
+}
+}  // namespace
+
 SKCell::SKCell()
 {
   double a=20.0;
@@ -37,12 +86,7 @@ SKCell::SKCell()
   double beta=90.0*M_PI/180.0;
   double gamma=90.0*M_PI/180.0;
 
-  double temp = (cos(alpha) - cos(gamma) * cos(beta)) / sin(gamma);
-
-  double3 v1 = double3(a, 0.0, 0.0);
-  double3 v2 = double3(b * cos(gamma), b * sin(gamma), 0.0);
-  double3 v3 = double3(c * cos(beta), c * temp, c * sqrt(1.0 - cos(beta)*cos(beta)-temp*temp));
-  _unitCell = double3x3(v1, v2, v3);
+  _unitCell = skCellFromParameters(a, b, c, alpha, beta, gamma);
 
   _inverseUnitCell = _unitCell.inverse();
   _fullCell = _unitCell;
@@ -84,12 +128,8 @@ SKCell::SKCell(double3x3 m)
 
 SKCell::SKCell(double a, double b, double c, double alpha, double beta, double gamma)
 {
-  double temp = (cos(alpha) - cos(gamma) * cos(beta)) / sin(gamma);
-
-  double3 v1 = double3(a, 0.0, 0.0);
-  double3 v2 = double3(b * cos(gamma), b * sin(gamma), 0.0);
-  double3 v3 = double3(c * cos(beta), c * temp, c * sqrt(1.0 - cos(beta)*cos(beta)-temp*temp));
-  _unitCell = double3x3(v1, v2, v3);
+  // exact zeros for right angles (see 'skCellFromParameters')
+  _unitCell = skCellFromParameters(a, b, c, alpha, beta, gamma);
 
   _inverseUnitCell = _unitCell.inverse();
   _fullCell = _unitCell;
@@ -116,10 +156,17 @@ SKCell::SKCell(SKBoundingBox boundingBox)
   double3 v2 = double3(0.0, std::fabs(boundingBox.maximum().y-boundingBox.minimum().y), 0.0);
   double3 v3 = double3(0.0, 0.0, std::fabs(boundingBox.maximum().z-boundingBox.minimum().z));
 
+  // a flat box, that of a planar molecule, is given a thickness: a cell without volume has no inverse
+  constexpr double minimumThickness = 1.0e-6;
+  v1.x = std::max(v1.x, minimumThickness);
+  v2.y = std::max(v2.y, minimumThickness);
+  v3.z = std::max(v3.z, minimumThickness);
+
   _unitCell = double3x3(v1, v2, v3);
   _inverseUnitCell = _unitCell.inverse();
   _fullCell = _unitCell;
   _inverseFullCell = _fullCell.inverse();
+  _boundingBox = enclosingBoundingBox();
 }
 
 SKCell::SKCell(SKCell superCell, int3 minimumReplica, int3 maximumReplica)
@@ -134,6 +181,7 @@ SKCell::SKCell(SKCell superCell, int3 minimumReplica, int3 maximumReplica)
 
   _minimumReplica = int3(0,0,0);
   _maximumReplica = int3(0,0,0);
+  _boundingBox = enclosingBoundingBox();
 }
 
 std::shared_ptr<SKCell> SKCell::superCell() const
@@ -149,17 +197,7 @@ void SKCell::setUnitCell(const double3x3& unitCell)
   _unitCell = unitCell;
 
   _inverseUnitCell = _unitCell.inverse();
-  _fullCell = _unitCell;
-
-  int dx = _maximumReplica.x - _minimumReplica.x + 1;
-  int dy = _maximumReplica.y - _minimumReplica.y + 1;
-  int dz = _maximumReplica.z - _minimumReplica.z + 1;
-
-  _fullCell.ax *= dx;  _fullCell.bx *= dy;  _fullCell.cx *= dz;
-  _fullCell.ay *= dx;  _fullCell.by *= dy;  _fullCell.cy *= dz;
-  _fullCell.az *= dx;  _fullCell.bz *= dy;  _fullCell.cz *= dz;
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 int3 SKCell::minimumReplicas() const
@@ -170,27 +208,7 @@ int3 SKCell::minimumReplicas() const
 void SKCell::setMinimumReplicas(const int3& minimumReplicas)
 {
   _minimumReplica = minimumReplicas;
-
-  int dx = _maximumReplica.x - _minimumReplica.x + 1;
-
-  _fullCell.ax = _unitCell.ax * double(dx);
-  _fullCell.ay = _unitCell.ay * double(dx);
-  _fullCell.az = _unitCell.az * double(dx);
-
-  int dy = _maximumReplica.y - _minimumReplica.y + 1;
-
-  _fullCell.bx = _unitCell.bx * double(dy);
-  _fullCell.by = _unitCell.by * double(dy);
-  _fullCell.bz = _unitCell.bz * double(dy);
-
-  int dz = _maximumReplica.z - _minimumReplica.z + 1;
-
-  _fullCell.cx = _unitCell.cx * double(dz);
-  _fullCell.cy = _unitCell.cy * double(dz);
-  _fullCell.cz = _unitCell.cz * double(dz);
-
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 int3 SKCell::maximumReplicas() const
@@ -201,26 +219,7 @@ int3 SKCell::maximumReplicas() const
 void SKCell::setMaximumReplicas(const int3& maximumReplicas)
 {
   _maximumReplica = maximumReplicas;
-
-  int dx = _maximumReplica.x - _minimumReplica.x + 1;
-
-  _fullCell.ax = _unitCell.ax * double(dx);
-  _fullCell.ay = _unitCell.ay * double(dx);
-  _fullCell.az = _unitCell.az * double(dx);
-
-  int dy = _maximumReplica.y - _minimumReplica.y + 1;
-
-  _fullCell.bx = _unitCell.bx * double(dy);
-  _fullCell.by = _unitCell.by * double(dy);
-  _fullCell.bz = _unitCell.bz * double(dy);
-
-  int dz = _maximumReplica.z - _minimumReplica.z + 1;
-
-  _fullCell.cx = _unitCell.cx * double(dz);
-  _fullCell.cy = _unitCell.cy * double(dz);
-  _fullCell.cz = _unitCell.cz * double(dz);
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 SKBoundingBox SKCell::enclosingBoundingBox()
@@ -265,12 +264,16 @@ int3 SKCell::replicaFromIndex(int index)
   int dz = _maximumReplica.z - _minimumReplica.z + 1;
   int n = dx * dy * dz;
 
-  // Same ordering as renderTranslationVectors(): x fastest, then y, then z.
-  int k1 = (index % n) % dx + _minimumReplica.x;
-  int k2 = ( (index % n) / dx ) % dy + _minimumReplica.y;
-  int k3 = ( (index % n) / (dx * dy) ) + _minimumReplica.z;
+  // no replicas (a maximum below a minimum) is a division by zero, and a negative index a negative remainder
+  if (dx <= 0 || dy <= 0 || dz <= 0) return _minimumReplica;
+  const int wrapped = ((index % n) + n) % n;
 
-   return int3(k1, k2, k3);
+  // the order of renderTranslationVectors: x fastest, z slowest
+  int k1 = wrapped % dx + _minimumReplica.x;
+  int k2 = (wrapped / dx) % dy + _minimumReplica.y;
+  int k3 = (wrapped / (dx * dy)) + _minimumReplica.z;
+
+  return int3(k1, k2, k3);
 }
 
 double3x3 SKCell::box() const
@@ -285,13 +288,19 @@ void SKCell::setBox(const double3x3& fullCell)
   int dx = _maximumReplica.x - _minimumReplica.x + 1;
   int dy = _maximumReplica.y - _minimumReplica.y + 1;
   int dz = _maximumReplica.z - _minimumReplica.z + 1;
+  // a maximum below a minimum is no replica to divide over
+  dx = std::max(dx, 1);
+  dy = std::max(dy, 1);
+  dz = std::max(dz, 1);
 
-  _unitCell = _fullCell;
+  // the unit cell is the box divided over the replicas
+  _unitCell = fullCell;
   _unitCell.ax /= double(dx);  _unitCell.bx /= double(dy);  _unitCell.cx /= double(dz);
   _unitCell.ay /= double(dx);  _unitCell.by /= double(dy);  _unitCell.cy /= double(dz);
   _unitCell.az /= double(dx);  _unitCell.bz /= double(dy);  _unitCell.cz /= double(dz);
 
   _inverseUnitCell = _unitCell.inverse();
+  _boundingBox = enclosingBoundingBox();
 }
 
 
@@ -312,14 +321,7 @@ int SKCell::minimumReplicaX() const
 void SKCell::setMinimumReplicaX(const int newValue)
 {
   _minimumReplica.x = newValue;
-
-  int dx = _maximumReplica.x - _minimumReplica.x + 1;
-
-  _fullCell.ax = _unitCell.ax * double(dx);
-  _fullCell.ay = _unitCell.ay * double(dx);
-  _fullCell.az = _unitCell.az * double(dx);
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 int SKCell::maximumReplicaX() const
@@ -330,14 +332,7 @@ int SKCell::maximumReplicaX() const
 void SKCell::setMaximumReplicaX(const int newValue)
 {
   _maximumReplica.x = newValue;
-
-  int dx = _maximumReplica.x - _minimumReplica.x + 1;
-
-  _fullCell.ax = _unitCell.ax * double(dx);
-  _fullCell.ay = _unitCell.ay * double(dx);
-  _fullCell.az = _unitCell.az * double(dx);
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 int SKCell::minimumReplicaY() const
@@ -348,14 +343,7 @@ int SKCell::minimumReplicaY() const
 void SKCell::setMinimumReplicaY(const int newValue)
 {
   _minimumReplica.y = newValue;
-
-  int dy = _maximumReplica.y - _minimumReplica.y + 1;
-
-  _fullCell.bx = _unitCell.bx * double(dy);
-  _fullCell.by = _unitCell.by * double(dy);
-  _fullCell.bz = _unitCell.bz * double(dy);
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 int SKCell::maximumReplicaY() const
@@ -366,14 +354,7 @@ int SKCell::maximumReplicaY() const
 void SKCell::setMaximumReplicaY(const int newValue)
 {
   _maximumReplica.y = newValue;
-
-  int dy = _maximumReplica.y - _minimumReplica.y + 1;
-
-  _fullCell.bx = _unitCell.bx * double(dy);
-  _fullCell.by = _unitCell.by * double(dy);
-  _fullCell.bz = _unitCell.bz * double(dy);
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 int SKCell::minimumReplicaZ() const
@@ -384,14 +365,7 @@ int SKCell::minimumReplicaZ() const
 void SKCell::setMinimumReplicaZ(const int newValue)
 {
   _minimumReplica.z = newValue;
-
-  int dz = _maximumReplica.z - _minimumReplica.z + 1;
-
-  _fullCell.cx = _unitCell.cx * double(dz);
-  _fullCell.cy = _unitCell.cy * double(dz);
-  _fullCell.cz = _unitCell.cz * double(dz);
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 int SKCell::maximumReplicaZ() const
@@ -402,14 +376,7 @@ int SKCell::maximumReplicaZ() const
 void SKCell::setMaximumReplicaZ(const int newValue)
 {
   _maximumReplica.z = newValue;
-
-  int dz = _maximumReplica.z - _minimumReplica.z + 1;
-
-  _fullCell.cx = _unitCell.cx * double(dz);
-  _fullCell.cy = _unitCell.cy * double(dz);
-  _fullCell.cz = _unitCell.cz * double(dz);
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 int3 SKCell::numberOfReplicas()
@@ -425,6 +392,19 @@ double SKCell::a() const
   return _unitCell[0].length();
 }
 
+// The full cell is the unit cell scaled by the replica counts, and the bounding box encloses it; every change of
+// the unit cell or the replicas has to carry both along (the a/b/c and alpha/beta/gamma setters failed to do so for
+// the full cell, and no setter did for the bounding box).
+void SKCell::updateFullCell()
+{
+  int dx = _maximumReplica.x - _minimumReplica.x + 1;
+  int dy = _maximumReplica.y - _minimumReplica.y + 1;
+  int dz = _maximumReplica.z - _minimumReplica.z + 1;
+  _fullCell = double3x3(double(dx) * _unitCell[0], double(dy) * _unitCell[1], double(dz) * _unitCell[2]);
+  _inverseFullCell = _fullCell.inverse();
+  _boundingBox = enclosingBoundingBox();
+}
+
 void SKCell::a(const double& newValue)
 {
   setLengthA(newValue);
@@ -432,21 +412,10 @@ void SKCell::a(const double& newValue)
 
 void SKCell::setLengthA(double value)
 {
-  double multiplier = value/a();
-  _unitCell = double3x3(multiplier * _unitCell[0], _unitCell[1], _unitCell[2]);
+  _unitCell = double3x3(skScaledAxis(_unitCell[0], value, double3(1.0, 0.0, 0.0)), _unitCell[1], _unitCell[2]);
   _inverseUnitCell = _unitCell.inverse();
 
-  _fullCell = _unitCell;
-
-  int dx = _maximumReplica.x - _minimumReplica.x + 1;
-  int dy = _maximumReplica.y - _minimumReplica.y + 1;
-  int dz = _maximumReplica.z - _minimumReplica.z + 1;
-
-  _fullCell.ax *= dx;  _fullCell.bx *= dy;  _fullCell.cx *= dz;
-  _fullCell.ay *= dx;  _fullCell.by *= dy;  _fullCell.cy *= dz;
-  _fullCell.az *= dx;  _fullCell.bz *= dy;  _fullCell.cz *= dz;
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 double SKCell::b() const
@@ -460,21 +429,10 @@ void SKCell::b(const double& newValue)
 
 void SKCell::setLengthB(double value)
 {
-  double multiplier = value/b();
-  _unitCell = double3x3(_unitCell[0], multiplier * _unitCell[1], _unitCell[2]);
+  _unitCell = double3x3(_unitCell[0], skScaledAxis(_unitCell[1], value, double3(0.0, 1.0, 0.0)), _unitCell[2]);
   _inverseUnitCell = _unitCell.inverse();
 
-  _fullCell = _unitCell;
-
-  int dx = _maximumReplica.x - _minimumReplica.x + 1;
-  int dy = _maximumReplica.y - _minimumReplica.y + 1;
-  int dz = _maximumReplica.z - _minimumReplica.z + 1;
-
-  _fullCell.ax *= dx;  _fullCell.bx *= dy;  _fullCell.cx *= dz;
-  _fullCell.ay *= dx;  _fullCell.by *= dy;  _fullCell.cy *= dz;
-  _fullCell.az *= dx;  _fullCell.bz *= dy;  _fullCell.cz *= dz;
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 double SKCell::c() const
@@ -484,21 +442,10 @@ double SKCell::c() const
 
 void SKCell::setLengthC(double value)
 {
-  double multiplier = value/c();
-  _unitCell = double3x3(_unitCell[0], _unitCell[1], multiplier * _unitCell[2]);
+  _unitCell = double3x3(_unitCell[0], _unitCell[1], skScaledAxis(_unitCell[2], value, double3(0.0, 0.0, 1.0)));
   _inverseUnitCell = _unitCell.inverse();
 
-  _fullCell = _unitCell;
-
-  int dx = _maximumReplica.x - _minimumReplica.x + 1;
-  int dy = _maximumReplica.y - _minimumReplica.y + 1;
-  int dz = _maximumReplica.z - _minimumReplica.z + 1;
-
-  _fullCell.ax *= dx;  _fullCell.bx *= dy;  _fullCell.cx *= dz;
-  _fullCell.ay *= dx;  _fullCell.by *= dy;  _fullCell.cy *= dz;
-  _fullCell.az *= dx;  _fullCell.bz *= dy;  _fullCell.cz *= dz;
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 void SKCell::c(const double& newValue)
@@ -512,6 +459,7 @@ double SKCell::alpha() const
   double length2 = column2.length();
   double length3 = column3.length();
 
+  // clamped: round-off puts the cosine of (nearly) collinear axes a little beyond +-1, where acos gives NaN
   return acos(std::clamp(double3::dot(column2, column3) / (length2 * length3), -1.0, 1.0));
 }
 void SKCell::alpha(const double& newValue)
@@ -521,26 +469,12 @@ void SKCell::alpha(const double& newValue)
 
 void SKCell::setAlphaAngle(double value)
 {
-  double betaAngle = beta();
-  double gammaAngle = gamma();
-  double temp = (cos(value) - cos(gammaAngle) * cos(betaAngle)) / sin(gammaAngle);
-  double lengthC = c();
-
-  double3 v3 = lengthC * double3(cos(betaAngle), temp, sqrt(1.0 - cos(betaAngle)*cos(betaAngle)-temp*temp));
-  _unitCell = double3x3(_unitCell[0], _unitCell[1], v3);
+  // all three axes from the lattice parameters, carried into the frame the cell is in: the setter used to put
+  // the new c (and b) axis in the canonical frame while leaving the a axis where it was, which bent the angles
+  // of a rotated cell
+  _unitCell = skCellOrientation(*this) * skCellFromParameters(a(), b(), c(), value, beta(), gamma());
   _inverseUnitCell = _unitCell.inverse();
-
-  _fullCell = _unitCell;
-
-  int dx = _maximumReplica.x - _minimumReplica.x + 1;
-  int dy = _maximumReplica.y - _minimumReplica.y + 1;
-  int dz = _maximumReplica.z - _minimumReplica.z + 1;
-
-  _fullCell.ax *= dx;  _fullCell.bx *= dy;  _fullCell.cx *= dz;
-  _fullCell.ay *= dx;  _fullCell.by *= dy;  _fullCell.cy *= dz;
-  _fullCell.az *= dx;  _fullCell.bz *= dy;  _fullCell.cz *= dz;
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 double SKCell::beta() const
@@ -550,32 +484,17 @@ double SKCell::beta() const
   double length1 = column1.length();
   double length3 = column3.length();
 
+  // clamped: round-off puts the cosine of (nearly) collinear axes a little beyond +-1, where acos gives NaN
   return acos(std::clamp(double3::dot(column1, column3) / (length1 * length3), -1.0, 1.0));
 }
 
 
 void SKCell::setBetaAngle(double value)
 {
-  double alphaAngle = alpha();
-  double gammaAngle = gamma();
-  double temp = (cos(alphaAngle) - cos(gammaAngle) * cos(value)) / sin(gammaAngle);
-  double lengthC = c();
-
-  double3 v3  = lengthC * double3(cos(value), temp, sqrt(1.0 - cos(value)*cos(value)-temp*temp));
-  _unitCell = double3x3(_unitCell[0], _unitCell[1], v3);
+  // see setAlphaAngle
+  _unitCell = skCellOrientation(*this) * skCellFromParameters(a(), b(), c(), alpha(), value, gamma());
   _inverseUnitCell = _unitCell.inverse();
-
-  _fullCell = _unitCell;
-
-  int dx = _maximumReplica.x - _minimumReplica.x + 1;
-  int dy = _maximumReplica.y - _minimumReplica.y + 1;
-  int dz = _maximumReplica.z - _minimumReplica.z + 1;
-
-  _fullCell.ax *= dx;  _fullCell.bx *= dy;  _fullCell.cx *= dz;
-  _fullCell.ay *= dx;  _fullCell.by *= dy;  _fullCell.cy *= dz;
-  _fullCell.az *= dx;  _fullCell.bz *= dy;  _fullCell.cz *= dz;
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 void SKCell::beta(const double& newValue)
@@ -589,33 +508,16 @@ double SKCell::gamma() const
   double length1 = column1.length();
   double length2 = column2.length();
 
+  // clamped: round-off puts the cosine of (nearly) collinear axes a little beyond +-1, where acos gives NaN
   return acos(std::clamp(double3::dot(column1, column2) / (length1 * length2), -1.0, 1.0));
 }
 
 void SKCell::setGammaAngle(double value)
 {
-  double alphaAngle = alpha();
-  double betaAngle = beta();
-  double lengthB = b();
-  double lengthC = c();
-  double temp = (cos(alphaAngle) - cos(value) * cos(betaAngle)) / sin(value);
-
-  double3 v2 = lengthB * double3(cos(value), sin(value), 0.0);
-  double3 v3 = lengthC * double3(cos(betaAngle), temp, sqrt(1.0 - cos(betaAngle)*cos(betaAngle)-temp*temp));
-  _unitCell = double3x3(_unitCell[0], v2, v3);
+  // see setAlphaAngle
+  _unitCell = skCellOrientation(*this) * skCellFromParameters(a(), b(), c(), alpha(), beta(), value);
   _inverseUnitCell = _unitCell.inverse();
-
-  _fullCell = _unitCell;
-
-  int dx = _maximumReplica.x - _minimumReplica.x + 1;
-  int dy = _maximumReplica.y - _minimumReplica.y + 1;
-  int dz = _maximumReplica.z - _minimumReplica.z + 1;
-
-  _fullCell.ax *= dx;  _fullCell.bx *= dy;  _fullCell.cx *= dz;
-  _fullCell.ay *= dx;  _fullCell.by *= dy;  _fullCell.cy *= dz;
-  _fullCell.az *= dx;  _fullCell.bz *= dy;  _fullCell.cz *= dz;
-
-  _inverseFullCell = _fullCell.inverse();
+  updateFullCell();
 }
 
 void SKCell::gamma(const double& newValue)
@@ -636,7 +538,8 @@ double SKCell::volume() const
 
   double3 v2 = double3::cross(column2, column3);
 
-  return double3::dot(column1,v2);
+  // the triple product is signed: a left-handed cell has a negative determinant but the same volume
+  return std::fabs(double3::dot(column1,v2));
 }
 
 double3 SKCell::perpendicularWidths() const
@@ -649,7 +552,9 @@ double3 SKCell::perpendicularWidths() const
   double3 v2 = double3::cross(column2, column3);
   double3 v3 = double3::cross(column3, column1);
 
-  double volume = double3::dot(column1,v2);
+  // the widths are distances between opposite faces, so the signed triple product of a left-handed cell is not
+  // taken as it is (the widths came out negative)
+  double volume = std::fabs(double3::dot(column1,v2));
 
   return double3(volume/v2.length(), volume/v3.length(), volume/v1.length());
 }
@@ -692,16 +597,18 @@ int3 SKCell::numberOfReplicas(double cutoff) const
   double3 v2 = double3::cross(column2, column3);
   double3 v3 = double3::cross(column3, column1);
 
-  double volume = double3::dot(column1,v2);
+  // as in perpendicularWidths: a left-handed cell gave negative widths and so zero or negative replica counts
+  double volume = std::fabs(double3::dot(column1,v2));
 
   double3 perpendicularWith = double3(volume/v2.length(), volume/v3.length(), volume/v1.length());
 
-  int3 replicas = int3(int(ceil(2.0 * cutoff / (perpendicularWith.x + 0.000001))),
-                       int(ceil(2.0 * cutoff / (perpendicularWith.y + 0.000001))),
-                       int(ceil(2.0 * cutoff / (perpendicularWith.z + 0.000001))));
+  // (a width added to in the denominator gave one replica too few to a cell just narrower than a multiple of
+  // twice the cut-off)
+  int3 replicas = int3(int(ceil(2.0 * cutoff / perpendicularWith.x)),
+                       int(ceil(2.0 * cutoff / perpendicularWith.y)),
+                       int(ceil(2.0 * cutoff / perpendicularWith.z)));
 
-
-   return replicas;
+  return replicas;
 }
 
 std::vector<float4> SKCell::renderTranslationVectors()

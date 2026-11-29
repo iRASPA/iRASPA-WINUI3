@@ -31,6 +31,10 @@
 #include "skrotationmatrix.h"
 #include <type_traits>
 #include <assert.h>
+#include <iterator>
+#include <map>
+#include <optional>
+#include <unordered_set>
 
 SKPointGroup::SKPointGroup(SKRotationalOccuranceTable table, int64_t number, RKString symbol, RKString schoenflies, Holohedry holohedry, Laue laue, bool centrosymmetric, bool enantiomorphic):
     _table(table), _number(number), _symbol(symbol), _schoenflies(schoenflies), _holohedry(holohedry), _laue(laue), _centrosymmetric(centrosymmetric), _enantiomorphic(enantiomorphic)
@@ -57,6 +61,13 @@ SKPointGroup::SKPointGroup(SKPointSymmetrySet pointSymmetry):_table(0, 0, 0, 0, 
       return;
     }
   }
+}
+
+std::optional<SKPointGroup> SKPointGroup::fromPointSymmetry(const SKPointSymmetrySet& set)
+{
+  const SKPointGroup pointGroup(set);
+  if (pointGroup.number() == 0) return std::nullopt;
+  return pointGroup;
 }
 
 RKString SKPointGroup::holohedryString() const
@@ -134,42 +145,21 @@ Centring SKPointGroup::computeCentering(SKTransformationMatrix basis)
     return Centring::primitive;
   case 2:
   {
-    // detect a-center
-    for(int i=0;i<3;i++)
+    // The columns of 'basis' are the conventional axes in the primitive basis: a centring vector t (in the
+    // conventional basis) is a lattice vector when basis * t is integer, i.e. when basis * (2 t) is even. With two
+    // lattice points per cell exactly one of the four candidates is. (The tests on single rows of the matrix,
+    // after spglib, hold for the matrices with entries in {0, +-1} only and misclassified a skewed or reduced
+    // basis such as the A-centred one with the columns (0, 1, 0), (1, 1, 0), (1, 1, 2), which they took for body
+    // centred. A basis that doubles a single axis, which none of the four fits, is no centring.)
+    auto even = [&](int3 n)
     {
-      // if (1,0,0) is found, then 'a' is detected
-      if (abs(basis[0][i]) == 1 && basis[1][i] == 0 && basis[2][i] == 0)
-      {
-        return Centring::a_face;
-      }
-    }
-
-    // detect b-center
-    for(int i=0;i<3;i++)
-    {
-      // if (0,1,0) is found, then 'b' is detected
-      if (basis[0][i] == 0 && abs(basis[1][i]) == 1 && basis[2][i] == 0)
-      {
-        return Centring::b_face;
-      }
-    }
-
-    // detect c-center
-    for(int i=0;i<3;i++)
-    {
-      // if (0,0,1) is found, then 'b' is detected
-      if (basis[0][i] == 0 && basis[1][i] == 0 && abs(basis[2][i]) == 1)
-      {
-        return Centring::c_face;
-      }
-    }
-
-    // detect body-center
-    int sum = abs(basis[0][0]) + abs(basis[1][0]) + abs(basis[2][0]);
-    if(sum == 2)
-    {
-      return Centring::body;
-    }
+      const int3 m = basis * n;
+      return m.x % 2 == 0 && m.y % 2 == 0 && m.z % 2 == 0;
+    };
+    if (even(int3(0, 1, 1))) return Centring::a_face;
+    if (even(int3(1, 0, 1))) return Centring::b_face;
+    if (even(int3(1, 1, 0))) return Centring::c_face;
+    if (even(int3(1, 1, 1))) return Centring::body;
     return Centring::none;
   }
   case 3:
@@ -253,48 +243,12 @@ SKTransformationMatrix SKPointGroup::computeBasisCorrection(SKTransformationMatr
 }
 
 
-std::optional<SKPointGroup> SKPointGroup::findPointGroup(double3x3 unitCell, std::vector<std::tuple<double3, int, double> > atoms, bool allowPartialOccupancies, double symmetryPrecision = 1e-2)
+// The point group of a structure: the search of SKSpaceGroup::findPointGroup (at the requested precision, or at a
+// shrunken one when the rotations found match no point group), which gives nothing rather than a point group
+// numbered 0 when no point group matches.
+std::optional<SKPointGroup> SKPointGroup::findPointGroup(double3x3 unitCell, const std::vector<std::tuple<double3, int, double> > &atoms, bool allowPartialOccupancies, double symmetryPrecision = 1e-2)
 {
-  std::vector<std::tuple<double3, int, double> > reducedAtoms{};
-
-  if(atoms.empty()) return std::nullopt;
-
-  if(allowPartialOccupancies)
-  {
-    reducedAtoms = atoms;
-  }
-  else
-  {
-    std::map<int, int> histogram{};
-    for(const std::tuple<double3, int, double> &atom: atoms)
-    {
-      histogram[std::get<1>(atom)] = histogram[std::get<1>(atom)] + 1;
-    }
-    std::map<int,int>::iterator index = std::min_element(histogram.begin(), histogram.end(),
-                                       [](const auto& l, const auto& r) { return l.second < r.second; });
-    int leastOccuringAtomType = index->first;
-
-    std::copy_if (atoms.begin(), atoms.end(), std::back_inserter(reducedAtoms), [leastOccuringAtomType](std::tuple<double3, int, double> a){return std::get<1>(a) == leastOccuringAtomType;} );
-  }
-  double3x3 smallestUnitCell = SKSymmetryCell::findSmallestPrimitiveCell(reducedAtoms, atoms, unitCell, allowPartialOccupancies, symmetryPrecision);
-
-  std::optional<double3x3> primitiveDelaunayUnitCell = SKSymmetryCell::computeDelaunayReducedCell(smallestUnitCell, symmetryPrecision);
-
-  if(primitiveDelaunayUnitCell)
-  {
-    SKPointSymmetrySet latticeSymmetries = SKSymmetryCell::findLatticeSymmetry(*primitiveDelaunayUnitCell, symmetryPrecision);
-
-    std::vector<std::tuple<double3, int, double> >positionInPrimitiveCell = SKSymmetryCell::trim(atoms, unitCell, *primitiveDelaunayUnitCell, allowPartialOccupancies, symmetryPrecision);
-
-    // The positions have been trimmed into the primitive Delaunay cell, so that is the lattice the distance
-    // test has to be made in.
-    SKSymmetryOperationSet spaceGroupSymmetries = SKSpaceGroup::findSpaceGroupSymmetry(*primitiveDelaunayUnitCell, positionInPrimitiveCell, positionInPrimitiveCell, latticeSymmetries, allowPartialOccupancies, symmetryPrecision);
-
-    SKPointSymmetrySet pointSymmetry = SKPointSymmetrySet(spaceGroupSymmetries.rotations());
-
-    return SKPointGroup(pointSymmetry);
-  }
-  return std::nullopt;
+  return SKSpaceGroup::findPointGroup(unitCell, atoms, allowPartialOccupancies, symmetryPrecision);
 }
 
 const std::optional<SKTransformationMatrix> SKPointGroup::constructAxes(std::vector<SKRotationMatrix> properRotations) const
@@ -332,11 +286,8 @@ const std::optional<SKTransformationMatrix> SKPointGroup::constructAxes(std::vec
         return a.length_squared() < b.length_squared();
     });
 
-    // two orthogonal axes are needed below
-    assert(orthogonalAxes.size() >= 2);
+    // the second and third axis are the two shortest orthogonal axes, so there have to be two
     if(orthogonalAxes.size() < 2) return std::nullopt;
-
-    // the second and thirs axis are the shortest orthogonal axes
     axes[0] = orthogonalAxes[0];
     axes[2] = orthogonalAxes[1];
 
@@ -442,6 +393,7 @@ const std::optional<SKTransformationMatrix> SKPointGroup::constructAxes(std::vec
   case Laue::none:
     return std::nullopt;
   }
+  return std::nullopt;
 }
 
 BinaryArchive &operator<<(BinaryArchive &stream, const SKPointGroup &pointGroup)
@@ -519,7 +471,7 @@ std::vector<SKPointGroup> SKPointGroup::pointGroupData = std::vector<SKPointGrou
   SKPointGroup(SKRotationalOccuranceTable(2, 0, 2, 1, 1, 1, 1, 2, 0, 2), 23, "6/m",   "C6h", Holohedry::hexagonal,    Laue::laue_6m,    true,  false),
   SKPointGroup(SKRotationalOccuranceTable(0, 0, 0, 0, 0, 1, 7, 2, 0, 2), 24, "622",   "D6",  Holohedry::hexagonal,    Laue::laue_6mmm,  false, true),
   SKPointGroup(SKRotationalOccuranceTable(0, 0, 0, 6, 0, 1, 1, 2, 0, 2), 25, "6mm",   "C6v", Holohedry::hexagonal,    Laue::laue_6mmm,  false, false),
-  SKPointGroup(SKRotationalOccuranceTable(2, 0, 0, 4, 0, 1, 3, 2, 0, 0), 26, "-6m",   "D3h", Holohedry::hexagonal,    Laue::laue_6mmm,  false, false),
+  SKPointGroup(SKRotationalOccuranceTable(2, 0, 0, 4, 0, 1, 3, 2, 0, 0), 26, "-6m2",  "D3h", Holohedry::hexagonal,    Laue::laue_6mmm,  false, false),
   SKPointGroup(SKRotationalOccuranceTable(2, 0, 2, 7, 1, 1, 7, 2, 0, 2), 27, "6/mmm", "D6h", Holohedry::hexagonal,    Laue::laue_6mmm,  true,  false),
   SKPointGroup(SKRotationalOccuranceTable(0, 0, 0, 0, 0, 1, 3, 8, 0, 0), 28, "23",    "T",   Holohedry::cubic,        Laue::laue_m3,    false, true),
   SKPointGroup(SKRotationalOccuranceTable(0, 0, 8, 3, 1, 1, 3, 8, 0, 0), 29, "m-3",   "Th",  Holohedry::cubic,        Laue::laue_m3,    true,  false),

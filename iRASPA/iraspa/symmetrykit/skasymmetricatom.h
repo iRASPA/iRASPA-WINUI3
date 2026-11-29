@@ -130,7 +130,7 @@ public:
     void setCopies(std::vector<std::shared_ptr<SKAtomCopy>> copies) {_copies = copies;}
 private:
     int64_t _versionNumber{2};
-    int64_t _asymmetricIndex;
+    int64_t _asymmetricIndex = 0;
     RKString _displayName = RKString("Default");
     double3 _position = double3(0,0,0);
     double _charge = 0;

@@ -69,7 +69,7 @@ private:
     int64_t _tag;
     AtomCopyType _type;
     std::weak_ptr<SKAsymmetricAtom> _parent;
-    int64_t _asymmetricIndex;
+    int64_t _asymmetricIndex = -1;  // no asymmetric atom yet (it used to be left indeterminate)
 
     friend BinaryArchive &operator<<(BinaryArchive &, const std::shared_ptr<SKAtomCopy> &);
     friend BinaryArchive &operator>>(BinaryArchive &, std::shared_ptr<SKAtomCopy> &);

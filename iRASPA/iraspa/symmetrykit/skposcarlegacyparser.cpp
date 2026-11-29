@@ -29,164 +29,27 @@
 #include "symmetrykitprotocols.h"
 #include "skasymmetricatom.h"
 #include "skelement.h"
+#include "skposcarparser.h"
 
 SKPOSCARLegacyParser::SKPOSCARLegacyParser(const std::filesystem::path &path, bool proteinOnlyAsymmetricUnitCell, bool asMolecule, CharacterSet charactersToBeSkipped, LogReporting *log): SKParser(),
   _scanner(path, charactersToBeSkipped), _proteinOnlyAsymmetricUnitCell(proteinOnlyAsymmetricUnitCell), _asMolecule(asMolecule), _log(log), _frame(std::make_shared<SKStructure>()), _spaceGroupHallNumber(1)
 {
   _frame->kind = SKStructure::Kind::crystal;
+  SKPOSCARParser::normalizeLineEnds(_scanner, charactersToBeSkipped);
 }
 
 SKPOSCARLegacyParser::SKPOSCARLegacyParser(RKString content, bool proteinOnlyAsymmetricUnitCell, bool asMolecule, CharacterSet charactersToBeSkipped, LogReporting *log): SKParser(),
   _scanner(content, charactersToBeSkipped), _proteinOnlyAsymmetricUnitCell(proteinOnlyAsymmetricUnitCell), _asMolecule(asMolecule), _log(log), _frame(std::make_shared<SKStructure>()), _spaceGroupHallNumber(1)
 {
   _frame->kind = SKStructure::Kind::crystal;
+  SKPOSCARParser::normalizeLineEnds(_scanner, charactersToBeSkipped);
 }
 
 void SKPOSCARLegacyParser::startParsing() noexcept(false)
 {
-  double3x3 unitCell{};
-  double3x3 inverseUnitCell{};
-
-  RKString scannedLine;
-  std::vector<RKString> termsScannedLined{};
-
-  // skip first line
-  _scanner.scanLine(scannedLine);
-  if(scannedLine.empty()) {throw std::runtime_error("Empty file");}
-
-  // skip first line
-  _scanner.scanLine(scannedLine);
-  if(scannedLine.empty()) {throw std::runtime_error("Empty file");}
-
-  // read first lattice vector
-  _scanner.scanUpToCharacters(CharacterSet::newlineCharacterSet(), scannedLine);
-  termsScannedLined = scannedLine.splitWhitespace();
-  if(termsScannedLined.size()<3) {throw std::runtime_error("Missing first lattice vector in POSCAR");}
-
-  bool succes = false;
-  unitCell.ax = termsScannedLined[0].toDouble(&succes);
-  if(!succes) {throw std::runtime_error("Could not parse the x-coordinate of first lattice vector");}
-
-  unitCell.ay = termsScannedLined[1].toDouble(&succes);
-  if(!succes) {throw std::runtime_error("Could not parse the y-coordinate of first lattice vector");}
-
-  unitCell.az = termsScannedLined[2].toDouble(&succes);
-  if(!succes) {throw std::runtime_error("Could not parse the z-coordinate of first lattice vector");}
-
-  // read second lattice vector
-  _scanner.scanUpToCharacters(CharacterSet::newlineCharacterSet(), scannedLine);
-  termsScannedLined = scannedLine.splitWhitespace();
-  if(termsScannedLined.size()<3) {throw std::runtime_error("Missing second lattice vector in POSCAR");}
-
-  unitCell.bx = termsScannedLined[0].toDouble(&succes);
-  if(!succes) {throw std::runtime_error("Could not parse the x-coordinate of second lattice vector");}
-
-  unitCell.by = termsScannedLined[1].toDouble(&succes);
-  if(!succes) {throw std::runtime_error("Could not parse the y-coordinate of second lattice vector");}
-
-  unitCell.bz = termsScannedLined[2].toDouble(&succes);
-  if(!succes) {throw std::runtime_error("Could not parse the z-coordinate of second lattice vector");}
-
-  // read third lattice vector
-  _scanner.scanUpToCharacters(CharacterSet::newlineCharacterSet(), scannedLine);
-  termsScannedLined = scannedLine.splitWhitespace();
-  if(termsScannedLined.size()<3) {throw std::runtime_error("Missing third lattice vector in POSCAR");}
-
-  unitCell.cx = termsScannedLined[0].toDouble(&succes);
-  if(!succes) {throw std::runtime_error("Could not parse the x-coordinate of third lattice vector");}
-
-  unitCell.cy = termsScannedLined[1].toDouble(&succes);
-  if(!succes) {throw std::runtime_error("Could not parse the y-coordinate of third lattice vector");}
-
-  unitCell.cz = termsScannedLined[2].toDouble(&succes);
-  if(!succes) {throw std::runtime_error("Could not parse the z-coordinate of third lattice vector");}
-
-  _frame->cell = std::make_shared<SKCell>(unitCell);
-  inverseUnitCell = unitCell.inverse();
-
-  /*
-  // read elements
-  _scanner.scanUpToCharacters(CharacterSet::newlineCharacterSet(), scannedLine);
-  std::vector<RKString> elementList = scannedLine.splitWhitespace();
-  if(elementList.empty())
-  {
-    if (_log)
-    {
-      _log->logMessage(LogReporting::ErrorLevel::error, "list of elements is empty");
-      return false;
-    }
-  }*/
-
-  // read amount of atoms per element
-  _scanner.scanUpToCharacters(CharacterSet::newlineCharacterSet(), scannedLine);
-  std::vector<RKString> amountList = scannedLine.splitWhitespace();
-  if(amountList.empty()) {throw std::runtime_error("List of amount of atoms is empty");}
-
-  /*
-  if(elementList.size() != amountList.size())
-  {
-    if (_log)
-    {
-      _log->logMessage(LogReporting::ErrorLevel::error, "the number of atoms list does not match the element list");
-    }
-  }*/
-
-  // skip first line
-  _scanner.scanUpToCharacters(CharacterSet::newlineCharacterSet(), scannedLine);
-  std::vector<RKString> directOrCartesian = scannedLine.splitWhitespace();
-
-    /*
-  if(elementList[0].toLower() == "selective") // skip Selective dynamics line
-  {
-    _scanner.scanUpToCharacters(CharacterSet::newlineCharacterSet(), scannedLine);
-    directOrCartesian = scannedLine.splitWhitespace();
-  }*/
-
-  bool cartesian = false;
-  if(directOrCartesian[0].toLower() == "cartesian")
-  {
-    cartesian = true;
-  }
-
-  for(int k=0; k<amountList.size(); k++)
-  {
-    int numberOfAtoms = amountList[k].toInt(&succes);
-
-    for(int i=0; i<numberOfAtoms;i++)
-    {
-      std::shared_ptr<SKAsymmetricAtom> atom = std::make_shared<SKAsymmetricAtom>();
-
-      // read atom
-      _scanner.scanUpToCharacters(CharacterSet::newlineCharacterSet(), scannedLine);
-      termsScannedLined = scannedLine.splitWhitespace();
-      if(termsScannedLined.size() < 3) {throw std::runtime_error("Error reading atoms");}
-
-      atom->setElementIdentifier(k+1);
-      atom->setDisplayName(RKString::number(k+1));
-
-      double3 position;
-      position.x = termsScannedLined[0].toDouble(&succes);
-      if(!succes) {throw std::runtime_error("Could not parse the x-coordinate");}
-
-      position.y = termsScannedLined[1].toDouble(&succes);
-      if(!succes) {throw std::runtime_error("Could not parse the y-coordinate");}
-
-      position.z = termsScannedLined[2].toDouble(&succes);
-      if(!succes) {throw std::runtime_error("Could not parse the z-coordinate");}
-
-      // convert to fractional position if Cartesian coordinates are specified
-      if(cartesian)
-      {
-        atom->setPosition(inverseUnitCell * position);
-      }
-      else
-      {
-        atom->setPosition(position);
-      }
-
-      _frame->atoms.push_back(atom);
-    }
-  }
+  // the VASP 4 form (species counts without element symbols) is read by the POSCAR parser itself: the species take
+  // their number in the file for an element, and the scaling factor (it used to be skipped unread) is applied
+  _frame->cell = SKPOSCARParser::parseStructure(_scanner, _frame);
 
   _movies.push_back({_frame});
 }

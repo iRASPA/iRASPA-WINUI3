@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <unordered_map>
@@ -44,6 +45,47 @@ bool latticeIsZero(const int3 &a)
   return a.x == 0 && a.y == 0 && a.z == 0;
 }
 
+// The product of two 64-bit integers in full, as a 128-bit two's complement number in two words. MSVC has no
+// 128-bit integer type, so the sum that raspa3 forms in __int128 is formed in these.
+struct SKInt128
+{
+  uint64_t low = 0;
+  uint64_t high = 0;
+};
+
+SKInt128 multiplyInFull(int64_t a, int64_t b)
+{
+  const bool negative = (a < 0) != (b < 0);
+  const uint64_t ua = a < 0 ? (~static_cast<uint64_t>(a) + 1u) : static_cast<uint64_t>(a);
+  const uint64_t ub = b < 0 ? (~static_cast<uint64_t>(b) + 1u) : static_cast<uint64_t>(b);
+  const uint64_t a0 = ua & 0xFFFFFFFFull;
+  const uint64_t a1 = ua >> 32;
+  const uint64_t b0 = ub & 0xFFFFFFFFull;
+  const uint64_t b1 = ub >> 32;
+  const uint64_t p00 = a0 * b0;
+  const uint64_t p01 = a0 * b1;
+  const uint64_t p10 = a1 * b0;
+  const uint64_t p11 = a1 * b1;
+  const uint64_t middle = (p00 >> 32) + (p01 & 0xFFFFFFFFull) + (p10 & 0xFFFFFFFFull);
+  SKInt128 product;
+  product.low = (p00 & 0xFFFFFFFFull) | (middle << 32);
+  product.high = p11 + (p01 >> 32) + (p10 >> 32) + (middle >> 32);
+  if (negative)
+  {
+    product.low = ~product.low + 1u;
+    product.high = ~product.high + (product.low == 0 ? 1u : 0u);
+  }
+  return product;
+}
+
+SKInt128 addInFull(const SKInt128 &a, const SKInt128 &b)
+{
+  SKInt128 sum;
+  sum.low = a.low + b.low;
+  sum.high = a.high + b.high + (sum.low < a.low ? 1u : 0u);
+  return sum;
+}
+
 int latticeVectorRank(const std::vector<int3> &vectors)
 {
   using Vector = std::array<int64_t, 3>;
@@ -51,6 +93,23 @@ int latticeVectorRank(const std::vector<int3> &vectors)
     return {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
   };
   auto nonZero = [](const Vector &u) { return u[0] != 0 || u[1] != 0 || u[2] != 0; };
+  // A direction is what matters and not its length, so each is brought down to its lowest terms: left as they
+  // came, the normal grew as the square of the entries and its product with a third as their cube, past what
+  // sixty-four bits hold for translations of a million cells or so, and three independent ones counted as two.
+  auto reduced = [](Vector u) -> Vector {
+    const int64_t divisor = std::gcd(std::gcd(u[0], u[1]), u[2]);
+    if (divisor > 1)
+    {
+      for (int64_t &entry : u)
+        entry /= divisor;
+    }
+    return u;
+  };
+  auto offPlane = [](const Vector &normal, const Vector &row) -> bool {
+    const SKInt128 sum = addInFull(addInFull(multiplyInFull(normal[0], row[0]), multiplyInFull(normal[1], row[1])),
+                                   multiplyInFull(normal[2], row[2]));
+    return sum.low != 0 || sum.high != 0;
+  };
 
   Vector along{{0, 0, 0}};
   Vector normal{{0, 0, 0}};
@@ -62,19 +121,19 @@ int latticeVectorRank(const std::vector<int3> &vectors)
       continue;
     if (rank == 0)
     {
-      along = row;
+      along = reduced(row);
       rank = 1;
     }
     else if (rank == 1)
     {
-      const Vector off = cross(along, row);
+      const Vector off = cross(along, reduced(row));
       if (nonZero(off))
       {
-        normal = off;
+        normal = reduced(off);
         rank = 2;
       }
     }
-    else if (normal[0] * row[0] + normal[1] * row[1] + normal[2] * row[2] != 0)
+    else if (offPlane(normal, row))
     {
       return 3;
     }
@@ -208,6 +267,12 @@ double includedRadius(const SKApolloniusPoreNetwork &network, const std::vector<
   return maximum;
 }
 
+// The widest percolating path and, where there is one, a second independent one (another lattice direction, or a
+// channel system that never meets the first). This is the port's two-channel extension of raspa3's
+// widestPercolatingPath and follows the same rules: a buried edge (no clearance) and an edge ending at a vertex
+// inside the atoms carry nothing, and the nodes of a path are read off once every edge as wide as its bottleneck
+// has been added, not when the first of them closed the loop, since a node behind a neck exactly that wide is
+// reachable at the bottleneck's radius and which of two tied edges the sort put first cannot decide that.
 std::vector<SKPercolatingPath> widestIndependentPercolatingPaths(const SKApolloniusPoreNetwork &network, int maxCount)
 {
   std::vector<SKPercolatingPath> paths;
@@ -225,9 +290,38 @@ std::vector<SKPercolatingPath> widestIndependentPercolatingPaths(const SKApollon
   std::vector<int3> loopVectors;
   std::unordered_set<int> percolatedRoots;
 
+  // the paths whose bottleneck level is still being added, by one node of each
+  std::vector<std::pair<size_t, int>> unsettled;
+  auto settle = [&]() {
+    for (const auto &entry : unsettled)
+    {
+      const int root = unionFind.find(entry.second).first;
+      SKPercolatingPath &path = paths[entry.first];
+      path.componentNodes.clear();
+      for (size_t node = 0; node < network.nodes.size(); ++node)
+      {
+        if (unionFind.find(static_cast<int>(node)).first == root)
+          path.componentNodes.push_back(static_cast<int>(node));
+      }
+    }
+    unsettled.clear();
+  };
+
   for (int index : order)
   {
     const SKPoreEdge &edge = network.edges[static_cast<size_t>(index)];
+    // an edge with no clearance is buried in the atoms: no sphere passes it
+    if (edge.radius <= 0.0)
+      break;
+    if (!unsettled.empty() && edge.radius < paths[unsettled.back().first].radius)
+      settle();
+    if (static_cast<int>(paths.size()) == maxCount && unsettled.empty())
+      break;
+    // nor does one pass an edge that ends at a vertex inside the atoms, as the channel analysis has it
+    if (network.nodes[static_cast<size_t>(edge.from)].radius <= 0.0 ||
+        network.nodes[static_cast<size_t>(edge.to)].radius <= 0.0)
+      continue;
+
     const auto from = unionFind.find(edge.from);
     const auto to = unionFind.find(edge.to);
     const int rootFrom = from.first;
@@ -237,6 +331,8 @@ std::vector<SKPercolatingPath> widestIndependentPercolatingPaths(const SKApollon
 
     if (rootFrom == rootTo)
     {
+      if (static_cast<int>(paths.size()) == maxCount)
+        continue;
       const int3 net = latticeSub(latticeAdd(accFrom, edge.delta), accTo);
       if (latticeIsZero(net))
         continue;
@@ -251,17 +347,11 @@ std::vector<SKPercolatingPath> widestIndependentPercolatingPaths(const SKApollon
       path.percolates = true;
       path.radius = edge.radius;
       path.limitingEdge = index;
-      for (size_t node = 0; node < network.nodes.size(); ++node)
-      {
-        if (unionFind.find(static_cast<int>(node)).first == rootFrom)
-          path.componentNodes.push_back(static_cast<int>(node));
-      }
       paths.push_back(path);
+      unsettled.emplace_back(paths.size() - 1, edge.from);
       percolatedRoots.insert(rootFrom);
       if (newDirection)
         loopVectors.push_back(net);
-      if (static_cast<int>(paths.size()) == maxCount)
-        break;
     }
     else
     {
@@ -271,6 +361,7 @@ std::vector<SKPercolatingPath> widestIndependentPercolatingPaths(const SKApollon
         percolatedRoots.insert(rootFrom);
     }
   }
+  settle();
   return paths;
 }
 
@@ -296,12 +387,27 @@ SKPercolatingPath widestPercolatingPath(const SKApolloniusPoreNetwork &network, 
     return network.edges[static_cast<size_t>(a)].radius > network.edges[static_cast<size_t>(b)].radius;
   });
 
+  // The components are read off once every edge as wide as the bottleneck has been added, not when the
+  // first of them closed the loop: a node behind a neck exactly that wide is reachable at the bottleneck's
+  // radius, so it is on the path, and which of two tied edges the sort put first cannot decide that. The same
+  // goes for a second channel closing a loop of its own at that radius, so every loop closed at it is kept.
   SKPeriodicUnionFind unionFind(static_cast<int>(network.nodes.size()));
-  int percolatingRoot = 0;
+  std::vector<int> percolatingMembers;
 
   for (int index : order)
   {
     const SKPoreEdge &edge = network.edges[static_cast<size_t>(index)];
+    // an edge with no clearance is buried in the atoms (the network keeps them): no sphere passes it, so a
+    // structure that percolates only through such edges does not percolate
+    if (edge.radius <= 0.0)
+      break;
+    if (path.percolates && edge.radius < path.radius)
+      break;
+    // nor does one pass an edge that ends at a vertex inside the atoms, as the channel analysis has it
+    if (network.nodes[static_cast<size_t>(edge.from)].radius <= 0.0 ||
+        network.nodes[static_cast<size_t>(edge.to)].radius <= 0.0)
+      continue;
+
     const auto from = unionFind.find(edge.from);
     const auto to = unionFind.find(edge.to);
     const int rootFrom = from.first;
@@ -314,11 +420,13 @@ SKPercolatingPath widestPercolatingPath(const SKApolloniusPoreNetwork &network, 
       const int3 net = latticeSub(latticeAdd(accFrom, edge.delta), accTo);
       if (!latticeIsZero(net))
       {
-        path.percolates = true;
-        path.radius = edge.radius;
-        path.limitingEdge = index;
-        percolatingRoot = rootFrom;
-        break;
+        if (!path.percolates)
+        {
+          path.percolates = true;
+          path.radius = edge.radius;
+          path.limitingEdge = index;
+        }
+        percolatingMembers.push_back(edge.from);
       }
     }
     else
@@ -330,9 +438,12 @@ SKPercolatingPath widestPercolatingPath(const SKApolloniusPoreNetwork &network, 
 
   if (!path.percolates)
     return path;
+  std::set<int> percolatingRoots;
+  for (int member : percolatingMembers)
+    percolatingRoots.insert(unionFind.find(member).first);
   for (int node : nodes)
   {
-    if (unionFind.find(node).first == percolatingRoot)
+    if (percolatingRoots.find(unionFind.find(node).first) != percolatingRoots.end())
       path.componentNodes.push_back(node);
   }
   return path;
@@ -345,7 +456,13 @@ SKPoreDiameters computePoreDiameters(const SKApolloniusPoreNetwork &network)
   if (network.nodes.empty() || network.edges.empty())
     return diameters;
 
-  const std::vector<SKPercolatingPath> paths = widestIndependentPercolatingPaths(network, 2);
+  std::vector<SKPercolatingPath> paths = widestIndependentPercolatingPaths(network, 2);
+  // Two channels tied at one bottleneck are each as good a path as the other; which of them closed its loop first
+  // is a question about the order of the edges and not about the crystal, so the one holding the larger sphere is
+  // reported first.
+  if (paths.size() >= 2 && paths[0].radius == paths[1].radius &&
+      includedRadius(network, paths[1].componentNodes) > includedRadius(network, paths[0].componentNodes))
+    std::swap(paths[0], paths[1]);
   if (paths.size() >= 1)
   {
     diameters.freeSphereDiameter = 2.0 * paths[0].radius;

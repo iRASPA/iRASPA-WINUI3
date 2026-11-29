@@ -1,11 +1,18 @@
 #include "skintegerchangeofbasis.h"
 
+#include <stdexcept>
+
 SKIntegerChangeOfBasis::SKIntegerChangeOfBasis(SKTransformationMatrix inversionTransformation)
 {
   _inverseChangeOfBasis = inversionTransformation;
   _changeOfBasis = inversionTransformation.adjugate();
   _changeOfBasisDeterminant = inversionTransformation.determinant();
   _inverseChangeOfBasisDeterminant = 1;
+  // a singular transformation is no change of basis: every product with it divides by its determinant
+  if (_changeOfBasisDeterminant == 0)
+  {
+    throw std::invalid_argument("SKIntegerChangeOfBasis: the transformation is singular (determinant zero)");
+  }
 }
 
 SKIntegerChangeOfBasis SKIntegerChangeOfBasis::inverse()

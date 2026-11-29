@@ -43,6 +43,13 @@ class SKPOSCARParser: public SKParser
 public:
   SKPOSCARParser(const std::filesystem::path &path, bool onlyAsymmetricUnitCell, bool asMolecule, CharacterSet charactersToBeSkipped);
   void startParsing() noexcept(false) override final;
+
+  // The structure part that POSCAR, CONTCAR, CHGCAR, LOCPOT and ELFCAR share (comment, scaling factor, lattice
+  // vectors, species and atom positions): the atoms are appended to 'frame', the cell is returned and the scanner
+  // is left after the last atom line.
+  static std::shared_ptr<SKCell> parseStructure(Scanner &scanner, const std::shared_ptr<SKStructure> &frame);
+  // Carriage returns as line ends: a scanner over "\r\n" or "\r" lines is replaced by one over "\n" lines.
+  static void normalizeLineEnds(Scanner &scanner, CharacterSet charactersToBeSkipped);
 private:
   Scanner _scanner;
   [[maybe_unused]] bool _proteinOnlyAsymmetricUnitCell;

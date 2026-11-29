@@ -487,16 +487,27 @@ std::vector<float4> SKComputeIsosurface::computeIsosurfaceCPUImplementation(int3
     strideZ = static_cast<size_t>(dimensions.x) * dimensions.y;
   }
 
-  MarchingCubes cube(dimensions.x, dimensions.y, dimensions.z);
-  cube.init_all();
+  // The cell is periodic, so the cube spanning its far face is the one that runs back round to the near face,
+  // and leaving it out loses a whole boundary layer of surface. The GPU extractor reaches round with a modulo
+  // on the sample index; this one cannot, so the field is given an extra plane on each axis that repeats the
+  // first. Either way every cube of the cell is counted exactly once (raspa3 EnergyIsosurface).
+  const int3 extended(dimensions.x + 1, dimensions.y + 1, dimensions.z + 1);
 
-  for (int i = 0; i < dimensions.x; i++)
+  MarchingCubes cube(extended.x, extended.y, extended.z);
+  cube.init_all();
+  // The vertex normals are central differences of the field, and on the two planes at the join they have to
+  // be read round it: a one-sided difference there tilts every normal on a cell face.
+  cube.set_periodic(true);
+
+  for (int i = 0; i < extended.x; i++)
   {
-    for (int j = 0; j < dimensions.y; j++)
+    for (int j = 0; j < extended.y; j++)
     {
-      for (int k = 0; k < dimensions.z; k++)
+      for (int k = 0; k < extended.z; k++)
       {
-        double value = (*voxels)[i + strideY * j + k * strideZ];
+        double value = (*voxels)[static_cast<size_t>(i % dimensions.x) +
+                                 strideY * static_cast<size_t>(j % dimensions.y) +
+                                 strideZ * static_cast<size_t>(k % dimensions.z)];
         cube.set_data(value, i, j, k);
       }
     }

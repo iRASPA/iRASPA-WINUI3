@@ -25,37 +25,55 @@
 #include <cmath>
 #include <iostream>
 #include <assert.h>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+#include <stdexcept>
+
+// The entries are ints, but every update of the Hermite normal form is formed in 64 bits and checked on the way
+// back: its entries can grow, and an int that wrapped gave a wrong transformation without any sign of it.
+static int narrowed(std::int64_t value)
+{
+  if (value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max())
+  {
+    throw std::overflow_error("RingMatrix: an entry of the Hermite or Smith normal form does not fit in an int\n");
+  }
+  return static_cast<int>(value);
+}
+
+static std::int64_t wide(int value) { return static_cast<std::int64_t>(value); }
 
 template <typename T> int sign(T val)
 {
   return (T(0) < val) - (val < T(0));
 }
 
-RingMatrix::RingMatrix(int rows, int columns, int initialValue): _rows(rows), _columns(columns), _grid(rows * columns)
+RingMatrix::RingMatrix(int rows, int columns, int initialValue): _rows(rows), _columns(columns), _grid(rows * columns, initialValue)
 {
-  std::fill(_grid.begin(), _grid.end(), initialValue);
 }
 
 RingMatrix RingMatrix::createRandomRingMatrix(int rows, int columns, int limit)
 {
   RingMatrix m = RingMatrix(rows,columns, 0);
 
-  for(size_t i=0;i<rows;i++)
+  for(int i=0;i<rows;i++)
   {
-    for(size_t j=0;j<columns;j++)
+    for(int j=0;j<columns;j++)
     {
-      m(i,j) = (rand() % limit) - limit;
+      m(i,j) = (std::rand() % (2 * limit + 1)) - limit;
     }
   }
   return m;
 }
 
-RingMatrix::RingMatrix(int rows, int columns, std::vector<std::vector<int>> data): _rows(rows), _columns(columns), _grid(rows * columns)
+RingMatrix::RingMatrix(int rows, int columns, std::vector<std::vector<int>> data): _rows(rows), _columns(columns), _grid(rows * columns, 0)
 {
-  std::fill(_grid.begin(), _grid.end(), 0);
-  for(size_t i=0;i<data.size();i++)
+  // entries beyond the matrix are dropped: an extra column would otherwise wrap into the next row
+  const int dataRows = std::min(rows, static_cast<int>(data.size()));
+  for(int i=0;i<dataRows;i++)
   {
-    for(size_t j=0;j<data[i].size();j++)
+    const int dataColumns = std::min(columns, static_cast<int>(data[i].size()));
+    for(int j=0;j<dataColumns;j++)
     {
       (*this)(i,j) = data[i][j];
     }
@@ -184,7 +202,9 @@ std::tuple<RingMatrix,RingMatrix,std::vector<int>>  RingMatrix::HermiteNormalFor
     bool found = false;
     for(int k=(r + 1);k<Apad._rows;k++)
     {
-      if(Apad(r, rp[r]) * Apad(k, j) != Apad(r, j) * Apad(k, rp[r]))
+      // the products are formed in 64 bits: in int they wrap for entries above 46340, and a wrapped product
+      // that happens to agree (65536 * 65536 wraps to 0) hides a rank increase
+      if(static_cast<std::int64_t>(Apad(r, rp[r])) * Apad(k, j) != static_cast<std::int64_t>(Apad(r, j)) * Apad(k, rp[r]))
       {
         found = true;
       }
@@ -214,7 +234,7 @@ std::tuple<RingMatrix,RingMatrix,std::vector<int>>  RingMatrix::HermiteNormalFor
         {
           for(int i=0;i<QQ._rows;i++)
           {
-            QQ(i, l) -= std::get<1>(columnReduction)(r, l) * QQ(i, r);
+            QQ(i, l) = narrowed(wide(QQ(i, l)) - wide(std::get<1>(columnReduction)(r, l)) * QQ(i, r));
           }
         }
       }
@@ -225,7 +245,7 @@ std::tuple<RingMatrix,RingMatrix,std::vector<int>>  RingMatrix::HermiteNormalFor
         {
           for(int j=0;j<QQ._rows;j++)
           {
-            QQ(r, j) += std::get<1>(columnReduction)(r, i) * QQ(i, j);
+            QQ(r, j) = narrowed(wide(QQ(r, j)) + wide(std::get<1>(columnReduction)(r, i)) * QQ(i, j));
           }
         }
       }
@@ -236,7 +256,8 @@ std::tuple<RingMatrix,RingMatrix,std::vector<int>>  RingMatrix::HermiteNormalFor
         {
           for(int l=0;l<QQ._columns;l++)
           {
-            QQ(i, l) = QQ(i, l) + std::get<0>(columnReduction)(i, r - 1) * QQ(r - 1, l) + std::get<0>(columnReduction)(i, r) * QQ(r, l);
+            QQ(i, l) = narrowed(wide(QQ(i, l)) + wide(std::get<0>(columnReduction)(i, r - 1)) * QQ(r - 1, l) +
+                                wide(std::get<0>(columnReduction)(i, r)) * QQ(r, l));
           }
         }
       }
@@ -246,8 +267,8 @@ std::tuple<RingMatrix,RingMatrix,std::vector<int>>  RingMatrix::HermiteNormalFor
       int d = std::get<0>(columnReduction)(r,     r    );
       for(int l=0;l<QQ._columns;l++)
       {
-        int temp1 = a * QQ(r - 1, l) + b * QQ(r, l);
-        int temp2 = c * QQ(r - 1, l) + d * QQ(r, l);
+        int temp1 = narrowed(wide(a) * QQ(r - 1, l) + wide(b) * QQ(r, l));
+        int temp2 = narrowed(wide(c) * QQ(r - 1, l) + wide(d) * QQ(r, l));
         QQ(r - 1, l) = temp1;
         QQ(r, l) = temp2;
       }
@@ -260,11 +281,10 @@ std::tuple<RingMatrix,RingMatrix,std::vector<int>>  RingMatrix::HermiteNormalFor
   // Extract the necessary matrices
   RingMatrix TT = RingMatrix(_rows, _rows, 0);
 
-  if(r>1)
-  {
-    TT.assignSubmatrix(0, 0, T.submatrix(1, 1, r - 2, _rows));
-    TT.assignSubmatrix(r - 2, 0, T.submatrix(r - 1, 1, _rows - r + 2, _rows));
-  }
+  // The rows of the padded matrix are the top border (0), the rows of A (1 .. rows) and the bottom border
+  // (rows + 1): TT is the block of T that acts on the rows of A. (raspa3 8ac59c98 takes rows 1 .. r-1 and
+  // r+1 .. rows+1 instead, which gives a non-unimodular transformation for rank-deficient input; not followed.)
+  TT.assignSubmatrix(0, 0, T.submatrix(1, 1, _rows, _rows));
   RingMatrix AA = RingMatrix(Apad.submatrix(1, 1, _rows, _columns));
 
   // Extract rank profile  FIX
@@ -296,30 +316,32 @@ std::tuple<RingMatrix,RingMatrix,RingMatrix> RingMatrix::ColumnReduction(RingMat
   // Transform A
   for(int j=col_1;j<m;j++)
   {
-    int v = A(row_start + 1, j);
+    std::int64_t v = A(row_start + 1, j);
     for(size_t i=0;i<conditioning.second.size();i++)
     {
-      v += conditioning.second[i] * A(row_start + 2 + i, j);
+      v += wide(conditioning.second[i]) * A(row_start + 2 + static_cast<int>(i), j);
     }
-    A(row_start + 1, j) = v;
+    A(row_start + 1, j) = narrowed(v);
   }
 
   // Compute Q transform
   // (t1: Int, m1: Int, m2: Int)
   std::tuple<int,int,int> extendedGCD = Ring::extendedGreatestCommonDivisor(A(row_start, col_1), A(row_start + 1, col_1));
 
-  int s = sign(A(row_start, col_1) * A(row_start + 1, col_2) - A(row_start, col_2) * A(row_start + 1, col_1));
+  int s = sign(static_cast<std::int64_t>(A(row_start, col_1)) * A(row_start + 1, col_2) -
+               static_cast<std::int64_t>(A(row_start, col_2)) * A(row_start + 1, col_1));
   RingMatrix Q = RingMatrix::identity(n);
-  int q1 = -s * A(row_start + 1, col_1) / std::get<0>(extendedGCD);
-  int q2 = s * A(row_start, col_1) / std::get<0>(extendedGCD);
+  int q1 = narrowed(-wide(s) * A(row_start + 1, col_1) / std::get<0>(extendedGCD));
+  int q2 = narrowed(wide(s) * A(row_start, col_1) / std::get<0>(extendedGCD));
   Q(row_start, row_start) = std::get<1>(extendedGCD);
   Q(row_start, row_start + 1) = std::get<2>(extendedGCD);
   Q(row_start + 1, row_start) = q1;
   Q(row_start + 1, row_start + 1) = q2;
 
   // Transform A
-  int v = std::get<1>(extendedGCD) * A(row_start, col_2) + std::get<2>(extendedGCD) * A(row_start + 1, col_2);
-  int t2 = q1 * A(row_start, col_2) + q2 * A(row_start + 1, col_2);
+  int v = narrowed(wide(std::get<1>(extendedGCD)) * A(row_start, col_2) +
+                   wide(std::get<2>(extendedGCD)) * A(row_start + 1, col_2));
+  int t2 = narrowed(wide(q1) * A(row_start, col_2) + wide(q2) * A(row_start + 1, col_2));
   A(row_start, col_1) = std::get<0>(extendedGCD);
   A(row_start, col_2) = v;
   A(row_start + 1, col_1) = 0;
@@ -328,8 +350,9 @@ std::tuple<RingMatrix,RingMatrix,RingMatrix> RingMatrix::ColumnReduction(RingMat
   {
     if(j != col_2)
     {
-      int v1 = std::get<1>(extendedGCD) * A(row_start, j) + std::get<2>(extendedGCD) * A(row_start + 1, j);
-      int v2 = q1 * A(row_start, j) + q2 * A(row_start + 1, j);
+      int v1 = narrowed(wide(std::get<1>(extendedGCD)) * A(row_start, j) +
+                        wide(std::get<2>(extendedGCD)) * A(row_start + 1, j));
+      int v2 = narrowed(wide(q1) * A(row_start, j) + wide(q2) * A(row_start + 1, j));
       A(row_start, j) = v1;
       A(row_start + 1, j) = v2;
     }
@@ -341,16 +364,16 @@ std::tuple<RingMatrix,RingMatrix,RingMatrix> RingMatrix::ColumnReduction(RingMat
     int s1 = -Ring::floorDivision(A(i, col_1), std::get<0>(extendedGCD));
     for(int j=col_1;j<m;j++)
     {
-      A(i, j) = A(i, j) + s1 * A(row_start, j);
+      A(i, j) = narrowed(wide(A(i, j)) + wide(s1) * A(row_start, j));
     }
     int s2 = -Ring::floorDivision(A(i, col_2), t2);
     for(int j=col_1;j<m;j++)
     {
-       A(i, j) = A(i, j) + s2 * A(row_start + 1, j);
+      A(i, j) = narrowed(wide(A(i, j)) + wide(s2) * A(row_start + 1, j));
     }
     for(int j=0;j<n;j++)
     {
-      int temp = Q(i, j) + s1 * Q(row_start, j) + s2 * Q(row_start + 1, j);
+      int temp = narrowed(wide(Q(i, j)) + wide(s1) * Q(row_start, j) + wide(s2) * Q(row_start + 1, j));
       Q(i, j) = temp;
     }
   }
@@ -362,16 +385,16 @@ std::tuple<RingMatrix,RingMatrix,RingMatrix> RingMatrix::ColumnReduction(RingMat
     int s1 = -Ring::floorDivision(A(i, col_1), std::get<0>(extendedGCD));
     for(int j=col_1;j<m;j++)
     {
-      A(i, j) += s1 * A(row_start, j);
+      A(i, j) = narrowed(wide(A(i, j)) + wide(s1) * A(row_start, j));
     }
     int s2 = -Ring::floorDivision(A(i, col_2), t2);
     for(int j=col_1;j<m;j++)
     {
-      A(i, j) += s2 * A(row_start + 1, j);
+      A(i, j) = narrowed(wide(A(i, j)) + wide(s2) * A(row_start + 1, j));
     }
     for(int j=0;j<n;j++)
     {
-      Q(i, j) +=  s1 * Q(row_start, j) + s2 * Q(row_start + 1, j);
+      Q(i, j) = narrowed(wide(Q(i, j)) + wide(s1) * Q(row_start, j) + wide(s2) * Q(row_start + 1, j));
     }
   }
 
@@ -386,15 +409,15 @@ std::pair<std::vector<int>,std::vector<int>> RingMatrix::Conditioning(RingMatrix
   int d21 = A(row_start + 1, col_1);
   int d22 = A(row_start + 1, col_2);
   std::vector<int> ci = std::vector<int>(k,0);   //[Int](repeating: 0, count : k)
-  if(d11 * d22 == d12 * d21)
+  if(static_cast<std::int64_t>(d11) * d22 == static_cast<std::int64_t>(d12) * d21)
   {
     for(int s=(row_start + 2);s<A._rows;s++)
     {
-      if(d11 * A(s, col_2) != d12 * A(s, col_1))
+      if(static_cast<std::int64_t>(d11) * A(s, col_2) != static_cast<std::int64_t>(d12) * A(s, col_1))
       {
         ci[s - row_start - 2] = 1;
-        d21 += A(s, col_1);
-        d22 += A(s, col_2);
+        d21 = narrowed(wide(d21) + A(s, col_1));
+        d22 = narrowed(wide(d22) + A(s, col_2));
         break;
       }
     }
@@ -429,7 +452,8 @@ std::pair<std::vector<int>,std::vector<int>> RingMatrix::Conditioning(RingMatrix
         ahatprime = Ring::modulo(ahat / gi, d11);
         biprime = Ring::modulo(bi / gi, d11);
         neg = false;
-        if(sign(d11 * d22 - d12 * d21) != sign(d11 * bip - d12 * bi))
+        if(sign(static_cast<std::int64_t>(d11) * d22 - static_cast<std::int64_t>(d12) * d21) !=
+           sign(static_cast<std::int64_t>(d11) * bip - static_cast<std::int64_t>(d12) * bi))
         {
           biprime = -biprime;
           neg = true;
@@ -451,16 +475,16 @@ std::pair<std::vector<int>,std::vector<int>> RingMatrix::Conditioning(RingMatrix
         if(neg)
         {
           ci[i] -= convertedRes;
-          d21 -= convertedRes * bi;
-          d22 -= convertedRes * bip;
-          ahat = Ring::modulo((ahat - convertedRes * bi), d11);
+          d21 = narrowed(wide(d21) - wide(convertedRes) * bi);
+          d22 = narrowed(wide(d22) - wide(convertedRes) * bip);
+          ahat = Ring::modulo(narrowed(wide(ahat) - wide(convertedRes) * bi), d11);
         }
         else
         {
           ci[i] += convertedRes;
-          d21 += convertedRes * bi;
-          d22 += convertedRes * bip;
-          ahat = Ring::modulo((ahat + convertedRes * bi), d11);
+          d21 = narrowed(wide(d21) + wide(convertedRes) * bi);
+          d22 = narrowed(wide(d22) + wide(convertedRes) * bip);
+          ahat = Ring::modulo(narrowed(wide(ahat) + wide(convertedRes) * bi), d11);
         }
         has_gi = false;
         i += 1;
@@ -482,9 +506,9 @@ std::variant<std::vector<int>, int> RingMatrix::Algorithm_6_14(int a, int b, int
 
   if(N<=1)
   {
-    std::cerr <<"STOP ERROR";
-    assert(false);
-    return {};
+    // every c works modulo 1: the int alternative (a braced empty return would be the vector alternative, an
+    // empty factorization that the caller adopts, after which no column is ever found)
+    return int{0};
   }
 
   while(true)
@@ -538,7 +562,7 @@ std::variant<std::vector<int>, int> RingMatrix::Algorithm_6_14(int a, int b, int
     {
       if(bi[i] != 0)
       {
-        int si = Ring::modulo(-ai[i] * xi[i], Nfact[i]);
+        int si = Ring::modulo(narrowed((-wide(ai[i]) * xi[i]) % Nfact[i]), Nfact[i]);
         int idx = si;
         while(idx <= k)
         {
@@ -555,7 +579,8 @@ std::variant<std::vector<int>, int> RingMatrix::Algorithm_6_14(int a, int b, int
       {
         for(size_t i=0;i<t;i++)
         {
-          int gi = Ring::greatestCommonDivisor(ai[i] + c * bi[i], Nfact[i]);
+          int gi = Ring::greatestCommonDivisor(
+              narrowed((wide(ai[i]) + static_cast<std::int64_t>(c) * bi[i]) % Nfact[i]), Nfact[i]);
 
           if(gi > 1)
           {
@@ -687,11 +712,11 @@ void RingMatrix::Smith_Theorem5(RingMatrix &A, RingMatrix &U, RingMatrix &V, int
     // Add ci[0] times the (i+1)-th row to the i-th row
     for(int j=0;j<m;j++)
     {
-      A(i, j) = A(i, j) + ci[0] * A(i + 1, j);
+      A(i, j) = narrowed(wide(A(i, j)) + wide(ci[0]) * A(i + 1, j));
     }
     for(int j=0;j<n;j++)
     {
-      U(i, j) = U(i, j) + ci[0] * U(i + 1, j);
+      U(i, j) = narrowed(wide(U(i, j)) + wide(ci[0]) * U(i + 1, j));
     }
 
     // Reduce i-th row modulo A[i, i]
@@ -704,7 +729,7 @@ void RingMatrix::Smith_Theorem5(RingMatrix &A, RingMatrix &U, RingMatrix &V, int
         A(i, j) = divmod.second;
         for(int k=0;k<m;k++)
         {
-          V(k, j) = V(k, j) - divmod.first * V(k, i);
+          V(k, j) = narrowed(wide(V(k, j)) - wide(divmod.first) * V(k, i));
         }
       }
     }
@@ -723,14 +748,14 @@ void RingMatrix::Smith_Theorem5(RingMatrix &A, RingMatrix &U, RingMatrix &V, int
     for(int i=(j + 1);i<n;i++)
     {
       int temp = A(i, j);
-      A(i, j) = std::get<1>(extendedGCD) * A(i, j) + std::get<2>(extendedGCD) * A(i, col);
-      A(i, col) = ss * temp + tt * A(i, col);
+      A(i, j) = narrowed(wide(std::get<1>(extendedGCD)) * A(i, j) + wide(std::get<2>(extendedGCD)) * A(i, col));
+      A(i, col) = narrowed(wide(ss) * temp + wide(tt) * A(i, col));
     }
     for(int i=0;i<m;i++)
     {
       int temp = V(i, j);
-      V(i, j) = std::get<1>(extendedGCD) * V(i, j) + std::get<2>(extendedGCD) * V(i, col);
-      V(i, col) = ss * temp + tt * V(i, col);
+      V(i, j) = narrowed(wide(std::get<1>(extendedGCD)) * V(i, j) + wide(std::get<2>(extendedGCD)) * V(i, col));
+      V(i, col) = narrowed(wide(ss) * temp + wide(tt) * V(i, col));
     }
 
     // Clear column j in rows below
@@ -741,11 +766,11 @@ void RingMatrix::Smith_Theorem5(RingMatrix &A, RingMatrix &U, RingMatrix &V, int
       {
         for(int jj=0;jj<m;jj++)
         {
-          A(i, jj) = A(i, jj) - mul * A(j, jj);
+          A(i, jj) = narrowed(wide(A(i, jj)) - wide(mul) * A(j, jj));
         }
         for(int jj=0;jj<n;jj++)
         {
-          U(i, jj) = U(i, jj) - mul * U(j, jj);
+          U(i, jj) = narrowed(wide(U(i, jj)) - wide(mul) * U(j, jj));
         }
       }
     }
@@ -760,7 +785,7 @@ void RingMatrix::Smith_Theorem5(RingMatrix &A, RingMatrix &U, RingMatrix &V, int
         A(j, jj) = divmod.second;
         for(int k=0;k<m;k++)
         {
-          V(k, jj) = V(k, jj) - divmod.first * V(k, j);
+          V(k, jj) = narrowed(wide(V(k, jj)) - wide(divmod.first) * V(k, j));
         }
       }
     }
@@ -789,7 +814,7 @@ void RingMatrix::Smith_Theorem5(RingMatrix &A, RingMatrix &U, RingMatrix &V, int
       A(col, j) = divmod.second;
       for(int k=0;k<m;k++)
       {
-        V(k, j) = V(k, j) - divmod.first * V(k, col);
+        V(k, j) = narrowed(wide(V(k, j)) - wide(divmod.first) * V(k, col));
       }
     }
   }
@@ -815,32 +840,16 @@ void RingMatrix::Smith_Theorem8(RingMatrix &A, RingMatrix &U, RingMatrix &V, int
       for(int i=(row + 1);i<n;i++)
       {
         int temp = A(i, row);
-        A(i, row) = std::get<1>(extendedGCD) * A(i, row) + std::get<2>(extendedGCD) * A(i, j);
-        A(i, j) = ss * temp + tt * A(i, j);
+        A(i, row) = narrowed(wide(std::get<1>(extendedGCD)) * A(i, row) + wide(std::get<2>(extendedGCD)) * A(i, j));
+        A(i, j) = narrowed(wide(ss) * temp + wide(tt) * A(i, j));
       }
       for(int i=0;i<m;i++)
       {
         int temp = V(i, row);
-        V(i, row) = std::get<1>(extendedGCD) * V(i, row) + std::get<2>(extendedGCD) * V(i, j);
-        V(i, j) = ss * temp + tt * V(i, j);
+        V(i, row) = narrowed(wide(std::get<1>(extendedGCD)) * V(i, row) + wide(std::get<2>(extendedGCD)) * V(i, j));
+        V(i, j) = narrowed(wide(ss) * temp + wide(tt) * V(i, j));
       }
 
-      // Reduce column row
-      for(int i=(row + 1);i<n;i++)
-      {
-         int d = Ring::floorDivision(A(i, row), A(row, row));
-         if(d != 0)
-         {
-           for(int jj=0;jj<m;jj++)
-           {
-             A(i, jj) = A(i, jj) - d * A(row, jj);
-          }
-          for(int jj=0;jj<n;jj++)
-          {
-            U(i, jj) = U(i, jj) - d * U(row, jj);
-          }
-        }
-      }
       // Reduce column row
       for(int i=(row + 1);i<n;i++)
       {
@@ -849,11 +858,11 @@ void RingMatrix::Smith_Theorem8(RingMatrix &A, RingMatrix &U, RingMatrix &V, int
         {
           for(int jj=0;jj<m;jj++)
           {
-            A(i, jj) = A(i, jj) - d * A(row, jj);
+            A(i, jj) = narrowed(wide(A(i, jj)) - wide(d) * A(row, jj));
           }
           for(int jj=0;jj<n;jj++)
           {
-            U(i, jj) = U(i, jj) - d * U(row, jj);
+            U(i, jj) = narrowed(wide(U(i, jj)) - wide(d) * U(row, jj));
           }
         }
       }
@@ -864,7 +873,9 @@ void RingMatrix::Smith_Theorem8(RingMatrix &A, RingMatrix &U, RingMatrix &V, int
 
 std::vector<int> RingMatrix::Algorithm_6_15(int a, std::vector<int> bi, int N)
 {
-  if(N == 1)
+  // the gcd with N depends on |N| only; modulo 0 or 1 every ci works, and the remainders below need N > 1
+  N = std::abs(N);
+  if(N <= 1)
   {
     return std::vector<int>(bi.size(), 0);
   }
@@ -906,7 +917,8 @@ std::vector<int> RingMatrix::Algorithm_6_15(int a, std::vector<int> bi, int N)
     {
       int convertedRes = std::get<1>(res);
       ci[i] = convertedRes;
-      ahat = (ahat +  convertedRes * bi[i]) % N;
+      // widened as everywhere else: the product of two residues overflows 32 bits for N > 46340
+      ahat = narrowed((wide(ahat) + wide(convertedRes) * wide(bi[i])) % N);
       i += 1;
       has_gi = false;
     }

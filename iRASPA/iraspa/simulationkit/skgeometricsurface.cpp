@@ -13,7 +13,19 @@
 namespace
 {
 constexpr double kPi = 3.14159265358979323846;
-}
+
+/// One neighbouring sphere reaching the sphere being measured, as the cap it cuts on it.
+struct SKReachingCap
+{
+  double3 centre;
+  double3 delta;
+  double3 axis;
+  double radius;
+  double cosineHalfAngle;
+  double distance;
+  size_t index;
+};
+} // namespace
 
 SKSurfaceAreaResult::SKSurfaceAreaResult(double areaValue, const SKFrameworkSnapshot &structure)
     : area(areaValue)
@@ -94,12 +106,19 @@ SKGeometricSurface SKGeometricSurface::build(const std::vector<double3> &fractio
   for (size_t atomIndex = 0; atomIndex < count; ++atomIndex)
   {
     const double radius = usedRadii[atomIndex];
-    if (radius <= 0.0)
+    // A site without a radius is a point: it has no surface, and the law of cosines below divides by
+    // its radius (raspa3 eachCapCoveringAtom).
+    if (!(radius > 0.0))
       continue;
 
     std::vector<SKSweepCircle> circles;
     std::vector<SKGeometricSurfaceClip> clips;
     bool buried = false;
+
+    // Every sphere reaching this one, as the cap it cuts on it (raspa3 eachCapCoveringAtom). The caps
+    // are collected first: which of two coincident or collinear spheres is the real neighbour cannot be
+    // left to the prune or the sweep.
+    std::vector<SKReachingCap> caps;
 
     for (size_t j = 0; j < clipperCentres.size() && !buried; ++j)
     {
@@ -120,7 +139,10 @@ SKGeometricSurface SKGeometricSurface::build(const std::vector<double3> &fractio
             const double distance = delta.length();
             if (distance < 1.0e-12)
             {
-              if (neighbourRadius > radius)
+              // Another sphere sitting exactly on this one: a larger one covers all of it, a smaller one
+              // nothing, and one of the same size is a duplicate in the input. The surface is counted
+              // once, on the one of the two with the lower index.
+              if (neighbourRadius > radius || (neighbourRadius == radius && j < atomIndex))
               {
                 buried = true;
                 break;
@@ -139,12 +161,8 @@ SKGeometricSurface SKGeometricSurface::build(const std::vector<double3> &fractio
               break;
             }
 
-            const double3 axis = delta / distance;
-            if (std::optional<SKSweepCircle> circle = SKMakeSweepCircle(axis, cosineHalfAngle))
-            {
-              circles.push_back(*circle);
-              clips.emplace_back(neighbourCentre, neighbourRadius);
-            }
+            caps.push_back(SKReachingCap{neighbourCentre, delta, delta / distance, neighbourRadius,
+                                         cosineHalfAngle, distance, j});
           }
         }
       }
@@ -152,6 +170,82 @@ SKGeometricSurface SKGeometricSurface::build(const std::vector<double3> &fractio
 
     if (buried)
       continue;
+
+    // An image hidden by another sitting exactly on it (a larger one, or one of the same size with the
+    // lower index) gives no cap: it would be a seam with a sphere that carries no surface. A sphere
+    // that reaches this one has every sphere coincident with it and at least as large among `caps`
+    // too, so the reaching caps are the whole of what has to be compared.
+    {
+      std::vector<SKReachingCap> visible;
+      visible.reserve(caps.size());
+      for (size_t i = 0; i < caps.size(); ++i)
+      {
+        bool hiddenByCoincidentImage = false;
+        for (size_t other = 0; other < caps.size(); ++other)
+        {
+          if (caps[other].radius < caps[i].radius)
+            continue;
+          if (caps[other].radius == caps[i].radius && caps[other].index >= caps[i].index)
+            continue;
+          const double3 separation = caps[other].delta - caps[i].delta;
+          if (double3::dot(separation, separation) < 1.0e-24)
+          {
+            hiddenByCoincidentImage = true;
+            break;
+          }
+        }
+        if (!hiddenByCoincidentImage)
+          visible.push_back(caps[i]);
+      }
+      caps.swap(visible);
+    }
+    std::vector<bool> hidden(caps.size(), false);
+
+    // Spheres with their centres on one line can all pass through one circle. Seen from one end of such
+    // a line every one of them cuts the same cap and only the farthest is a real neighbour; seen from
+    // the middle, two caps on opposite axes that meet or overlap cover the sphere between them.
+    constexpr double sameCircleTolerance = 1.0e-12;
+    for (size_t i = 0; i < caps.size() && !buried; ++i)
+    {
+      for (size_t k = i + 1; k < caps.size(); ++k)
+      {
+        const SKReachingCap &first = caps[i];
+        const SKReachingCap &second = caps[k];
+        if (first.cosineHalfAngle + second.cosineHalfAngle <= sameCircleTolerance)
+        {
+          const double3 opposite = first.axis + second.axis;
+          if (double3::dot(opposite, opposite) < sameCircleTolerance * sameCircleTolerance)
+          {
+            buried = true;
+            break;
+          }
+        }
+        if (std::abs(first.cosineHalfAngle - second.cosineHalfAngle) < sameCircleTolerance)
+        {
+          const double3 apart = first.axis - second.axis;
+          if (double3::dot(apart, apart) < sameCircleTolerance * sameCircleTolerance)
+          {
+            const bool firstIsNearer = first.distance < second.distance ||
+                                       (first.distance == second.distance && first.index > second.index);
+            hidden[firstIsNearer ? i : k] = true;
+          }
+        }
+      }
+    }
+
+    if (buried)
+      continue;
+
+    for (size_t i = 0; i < caps.size(); ++i)
+    {
+      if (hidden[i])
+        continue;
+      if (std::optional<SKSweepCircle> circle = SKMakeSweepCircle(caps[i].axis, caps[i].cosineHalfAngle))
+      {
+        circles.push_back(*circle);
+        clips.emplace_back(caps[i].centre, caps[i].radius);
+      }
+    }
 
     // Contained discs add latitudes at which nothing happens to the area sweep; they do not change
     // the clip test, a point inside an inner sphere already being inside the outer one.

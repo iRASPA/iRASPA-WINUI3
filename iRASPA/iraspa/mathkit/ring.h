@@ -22,6 +22,7 @@
 #pragma once
 
 #include <tuple>
+#include <utility>
 
 struct Ring
 {

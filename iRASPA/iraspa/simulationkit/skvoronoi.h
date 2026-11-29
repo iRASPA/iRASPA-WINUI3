@@ -92,6 +92,9 @@ public:
   SKVoronoiCell computeCell(int siteIndex) const;
   std::vector<SKVoronoiCell> computeAllCells() const;
 
+  double cellVolume() const { return _cellVolume; }
+  const std::vector<double3> &positions() const { return _positions; }
+
 private:
   double3x3 _unitCell{};
   double3x3 _inverseUnitCell{};

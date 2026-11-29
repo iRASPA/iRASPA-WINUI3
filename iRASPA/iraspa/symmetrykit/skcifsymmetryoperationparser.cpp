@@ -7,6 +7,9 @@
 #include "skrotationmatrix.h"
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
+#include <string>
+#include <utility>
 
 namespace
 {
@@ -94,6 +97,11 @@ SKSeitzIntegerMatrix SKCIFSymmetryOperationParser::parse(const RKString &xyz)
 
   const double3 fractional = double3::fract(translation);
   SKRotationMatrix rotation(column0, column1, column2);
+  // a symmetry operation maps the lattice onto itself: "x,x,x" (determinant 0) and "2x,y,z" are none
+  if (std::abs(rotation.int3x3.determinant()) != 1)
+  {
+    throw SKCIFSymmetryOperationParserError("invalidRotation: " + trimmed.utf8());
+  }
   return SKSeitzIntegerMatrix(rotation, translationFromFractional(fractional));
 }
 
@@ -114,40 +122,80 @@ std::pair<int3, double> SKCIFSymmetryOperationParser::parseComponent(const std::
   double translation = 0.0;
 
   size_t index = 0;
-  const size_t end = input.size();
+
+  // spaces inside a component ("x + 1/2") carry no meaning
+  std::string stripped;
+  stripped.reserve(input.size());
+  for (char character : input)
+  {
+    if (!std::isspace(static_cast<unsigned char>(character))) stripped.push_back(character);
+  }
+  if (stripped.empty())
+  {
+    throw SKCIFSymmetryOperationParserError("invalidFormat: " + input);
+  }
+  const std::string &text = stripped;
+  const size_t end = text.size();
 
   while (index < end)
   {
     double sign = 1.0;
 
-    if (input[index] == '+')
+    if (text[index] == '+')
     {
       ++index;
     }
-    else if (input[index] == '-')
+    else if (text[index] == '-')
     {
       sign = -1.0;
       ++index;
+    }
+    else if (index > 0)
+    {
+      // terms are joined by a sign: "xx" was read as 2x and "x1/2" as x+1/2
+      throw SKCIFSymmetryOperationParserError("invalidFormat: " + input);
     }
 
     bool hasNumber = false;
     double numerator = 0.0;
     double denominator = 1.0;
 
-    while (index < end && std::isdigit(static_cast<unsigned char>(input[index])))
+    while (index < end && std::isdigit(static_cast<unsigned char>(text[index])))
     {
       hasNumber = true;
-      numerator = numerator * 10.0 + static_cast<double>(input[index] - '0');
+      numerator = numerator * 10.0 + static_cast<double>(text[index] - '0');
       ++index;
     }
 
-    if (index < end && input[index] == '/')
+    // a decimal number, "0.5" or ".5": decimal translations such as "0.25+y" or "0.33333+x" used to be rejected
+    bool isDecimal = false;
+    if (index < end && text[index] == '.')
+    {
+      isDecimal = true;
+      ++index;
+      bool hasFraction = false;
+      double scale = 0.1;
+      while (index < end && std::isdigit(static_cast<unsigned char>(text[index])))
+      {
+        hasFraction = true;
+        numerator += scale * static_cast<double>(text[index] - '0');
+        scale *= 0.1;
+        ++index;
+      }
+      if (!hasNumber && !hasFraction)
+      {
+        throw SKCIFSymmetryOperationParserError("invalidFormat: " + input);  // a lone '.'
+      }
+      hasNumber = true;
+    }
+
+    if (!isDecimal && index < end && text[index] == '/')
     {
       ++index;
       denominator = 0.0;
-      while (index < end && std::isdigit(static_cast<unsigned char>(input[index])))
+      while (index < end && std::isdigit(static_cast<unsigned char>(text[index])))
       {
-        denominator = denominator * 10.0 + static_cast<double>(input[index] - '0');
+        denominator = denominator * 10.0 + static_cast<double>(text[index] - '0');
         ++index;
       }
       if (denominator == 0.0)
@@ -160,7 +208,7 @@ std::pair<int3, double> SKCIFSymmetryOperationParser::parseComponent(const std::
 
     if (index < end)
     {
-      const char axis = static_cast<char>(std::tolower(static_cast<unsigned char>(input[index])));
+      const char axis = static_cast<char>(std::tolower(static_cast<unsigned char>(text[index])));
       if (axis == 'x' || axis == 'y' || axis == 'z')
       {
         if (std::fabs(value) != 1.0)

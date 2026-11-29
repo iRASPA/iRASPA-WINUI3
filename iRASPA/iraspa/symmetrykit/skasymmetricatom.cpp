@@ -45,12 +45,15 @@ SKAsymmetricAtom::SKAsymmetricAtom(): _displayName("C"), _elementIdentifier(6)
 
 SKAsymmetricAtom::SKAsymmetricAtom(RKString displayName, int elementIdentifier): _displayName(displayName), _elementIdentifier(elementIdentifier)
 {
-  _uniqueForceFieldName = PredefinedElements::predefinedElements[elementIdentifier]._chemicalSymbol;
+  // an identifier past the table of elements has no symbol to read (it was read past the end of the table)
+  if (_elementIdentifier < 0 || static_cast<size_t>(_elementIdentifier) >= PredefinedElements::predefinedElements.size()) _elementIdentifier = 0;
+  _uniqueForceFieldName = PredefinedElements::predefinedElements[static_cast<size_t>(_elementIdentifier)]._chemicalSymbol;
 }
 
 SKAsymmetricAtom::SKAsymmetricAtom(RKString displayName, int elementIdentifier, double occupancy): _displayName(displayName), _elementIdentifier(elementIdentifier), _occupancy(occupancy)
 {
-  _uniqueForceFieldName = PredefinedElements::predefinedElements[elementIdentifier]._chemicalSymbol;
+  if (_elementIdentifier < 0 || static_cast<size_t>(_elementIdentifier) >= PredefinedElements::predefinedElements.size()) _elementIdentifier = 0;
+  _uniqueForceFieldName = PredefinedElements::predefinedElements[static_cast<size_t>(_elementIdentifier)]._chemicalSymbol;
 }
 
 SKAsymmetricAtom::SKAsymmetricAtom(const SKAsymmetricAtom &asymmetricAtom)
@@ -90,6 +93,8 @@ SKAsymmetricAtom::SKAsymmetricAtom(const SKAsymmetricAtom &asymmetricAtom)
   _backBoneAtom = asymmetricAtom._backBoneAtom;
   _fractional = asymmetricAtom._fractional;
   _solvent = asymmetricAtom._solvent;
+  _symmetryType = asymmetricAtom._symmetryType;
+  _displacement = asymmetricAtom._displacement;
 
   _copies = std::vector<std::shared_ptr<SKAtomCopy>>{};
 }

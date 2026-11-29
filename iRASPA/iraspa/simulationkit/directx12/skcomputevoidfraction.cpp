@@ -59,7 +59,7 @@ SKComputeVoidFraction::SKComputeVoidFraction()
   params[0].DescriptorTable.pDescriptorRanges = ranges;
   params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
   params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-  params[1].Constants.Num32BitValues = 2; // inputCount, pad
+  params[1].Constants.Num32BitValues = 2; // inputCount, logShift
   params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
   D3D12_ROOT_SIGNATURE_DESC rsDesc{};
@@ -114,8 +114,9 @@ double SKComputeVoidFraction::ComputeVoidFraction(std::vector<float> *voxels)
 double SKComputeVoidFraction::computeVoidFractionCPU(std::vector<float> *voxels)
 {
   double fraction = 0.0;
+  // held below the overflow of exp: a well deeper than 700 kT is no real framework
   for (float value : *voxels)
-    fraction += std::exp(-(1.0 / 298.0) * double(value));
+    fraction += std::exp(std::min(-(1.0 / 298.0) * double(value), 700.0));
   return fraction / double(voxels->size());
 }
 
@@ -148,7 +149,26 @@ double SKComputeVoidFraction::computeVoidFractionGPU(std::vector<float> *voxels)
   cpu.ptr += _descriptorSize;
   createBufferUav(_device.Get(), partialBuf.Get(), static_cast<UINT>(nWorkGroups), sizeof(float), cpu);
 
-  int constants[2] = { static_cast<int>(inputCount), 0 };
+  // Each weight is held below e^700, as on the processor, and not below e^80: a float holds no more than
+  // e^88.7, so a field whose deepest point is beyond e^80 has its weights summed relative to that point,
+  // e^(-U/kT - shift), and the shift put back in double precision at the end. Where no point is that deep
+  // the shift is nought and the weights are what they always were.
+  constexpr double exponentCeiling = 700.0;
+  double largestExponent = 0.0;
+  for (size_t i = 0; i < inputCount; ++i)
+  {
+    const double exponent = -(1.0 / 298.0) * double((*voxels)[i]);
+    if (std::isfinite(exponent))
+      largestExponent = std::max(largestExponent, exponent);
+  }
+  const double logShift = largestExponent > 80.0 ? std::min(largestExponent, exponentCeiling) : 0.0;
+
+  struct VoidFractionConstants
+  {
+    int inputCount;
+    float logShift;
+  };
+  const VoidFractionConstants constants = { static_cast<int>(inputCount), static_cast<float>(logShift) };
 
   resetCommandList();
   _commandList->SetPipelineState(_pso.Get());
@@ -156,7 +176,7 @@ double SKComputeVoidFraction::computeVoidFractionGPU(std::vector<float> *voxels)
   ID3D12DescriptorHeap *heaps[] = { _descriptorHeap.Get() };
   _commandList->SetDescriptorHeaps(1, heaps);
   _commandList->SetComputeRootDescriptorTable(0, _descriptorHeap->GetGPUDescriptorHandleForHeapStart());
-  _commandList->SetComputeRoot32BitConstants(1, 2, constants, 0);
+  _commandList->SetComputeRoot32BitConstants(1, 2, &constants, 0);
   _commandList->Dispatch(static_cast<UINT>(nWorkGroups), 1, 1);
   executeAndWait();
 
@@ -166,14 +186,15 @@ double SKComputeVoidFraction::computeVoidFractionGPU(std::vector<float> *voxels)
   double fraction = 0.0;
   for (float v : partialSums)
     fraction += double(v);
-  return fraction / double(inputCount);
+  // (the shift put back on the average, at most e^700, and not on the sum, which could pass what a double holds)
+  return (fraction / double(inputCount)) * std::exp(logShift);
 }
 
 const std::string SKComputeVoidFraction::_voidFractionKernel = R"foo(
 cbuffer Constants : register(b0)
 {
   int inputCount;
-  int pad;
+  float logShift;
 };
 
 StructuredBuffer<float> inputEnergy : register(t0);
@@ -186,8 +207,12 @@ void ComputeVoidFraction(uint3 dtid : SV_DispatchThreadID, uint gidx : SV_GroupI
 {
   uint global_id = dtid.x;
   float value = 0.0f;
+  // The weight is held below e^700, as on the processor, and taken relative to e^logShift, the deepest point
+  // of the field when that is beyond e^80: in single precision exp overflows past 88.7, and one voxel in a
+  // well that deep turned the whole void fraction into infinity. Relative to the deepest point no weight is
+  // above one, and a group's sum of them stays within the float range; the host puts the shift back.
   if (global_id < (uint)inputCount)
-    value = exp(-(1.0f / 298.0f) * inputEnergy[global_id]);
+    value = exp(min(-(1.0f / 298.0f) * inputEnergy[global_id], 700.0f) - logShift);
   localSums[gidx] = value;
 
   GroupMemoryBarrierWithGroupSync();

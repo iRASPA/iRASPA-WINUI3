@@ -4,6 +4,7 @@
  ********************************************************************************************************************/
 
 #include "skcomputeenergygrid.h"
+#include <skblockingpocket.h>
 #include <iostream>
 #include <algorithm>
 #include <atomic>
@@ -53,6 +54,59 @@ void createBufferUav(ID3D12Device *device, ID3D12Resource *resource, UINT numEle
   uav.Buffer.NumElements = std::max(1u, numElements);
   uav.Buffer.StructureByteStride = stride;
   device->CreateUnorderedAccessView(resource, nullptr, &uav, handle);
+}
+
+// The pockets the probe cannot reach, written onto the field once the atoms have been summed into it
+// (raspa3 applyBlockingSpheresToEnergy). A blocked point has the pocket's ramp and no less than what the
+// framework makes of it: a sphere reaches into the walls round its pocket, and the foot of the ramp, nought
+// at the sphere's surface, written over the energy of an atom's core there left a rim of void inside the
+// wall. The nearest copy of a pocket is the nearest in angstrom, which in a skewed cell is not always the
+// one nearest in fractions of the cell.
+void applyBlockingPockets(std::vector<float> &energy, int3 size, const double3x3 &unitCell,
+                          const std::vector<double4> &blockingPockets, double energyPerAngstrom, double ceiling)
+{
+  if (blockingPockets.empty() || size.x <= 0 || size.y <= 0 || size.z <= 0)
+    return;
+  if (energy.size() < static_cast<size_t>(size.x) * static_cast<size_t>(size.y) * static_cast<size_t>(size.z))
+    return;
+
+  const SKShortestImage shortestImage(unitCell);
+  const double denomX = double(std::max(size.x - 1, 1));
+  const double denomY = double(std::max(size.y - 1, 1));
+  const double denomZ = double(std::max(size.z - 1, 1));
+
+  const unsigned threadCount = std::max(1u, std::thread::hardware_concurrency());
+  std::atomic<int> nextZ{0};
+  std::vector<std::thread> workers;
+  workers.reserve(threadCount);
+  for (unsigned t = 0; t < threadCount; ++t)
+  {
+    workers.emplace_back([&]() {
+      for (;;)
+      {
+        const int z = nextZ.fetch_add(1, std::memory_order_relaxed);
+        if (z >= size.z)
+          break;
+        for (int y = 0; y < size.y; ++y)
+        {
+          for (int x = 0; x < size.x; ++x)
+          {
+            const double3 position(double(x) / denomX, double(y) / denomY, double(z) / denomZ);
+            const double pocket = SKBlockingPocketDistance(position, unitCell, shortestImage, blockingPockets);
+            if (pocket < 0.0)
+            {
+              const size_t voxel = static_cast<size_t>(x) +
+                                   static_cast<size_t>(size.x) * (static_cast<size_t>(y) +
+                                                                  static_cast<size_t>(size.y) * static_cast<size_t>(z));
+              energy[voxel] = SKBlockedEnergy(energy[voxel], pocket, energyPerAngstrom, ceiling);
+            }
+          }
+        }
+      }
+    });
+  }
+  for (std::thread &worker : workers)
+    worker.join();
 }
 } // namespace
 
@@ -142,6 +196,7 @@ std::vector<bool> SKComputeEnergyGrid::blockedGridPoints(int3 size, double3x3 un
   const double denomX = double(std::max(size.x - 1, 1));
   const double denomY = double(std::max(size.y - 1, 1));
   const double denomZ = double(std::max(size.z - 1, 1));
+  const SKShortestImage shortestImage(unitCell);
 
   for (int k = 0; k < size.z; ++k)
   {
@@ -150,15 +205,13 @@ std::vector<bool> SKComputeEnergyGrid::blockedGridPoints(int3 size, double3x3 un
       for (int i = 0; i < size.x; ++i)
       {
         // The grid spans the unit cell, whatever the replica cell the atoms are wrapped over, and a pocket
-        // is a feature of the framework, so the nearest image is taken in unit-cell coordinates.
+        // is a feature of the framework, so the nearest image is taken over the unit cell's lattice: the
+        // nearest in angstrom, which in a skewed cell is not always the one nearest in fractions.
         const double3 position(double(i) / denomX, double(j) / denomY, double(k) / denomZ);
         for (const double4 &pocket : blockingPockets)
         {
-          double3 ds = position - double3(pocket.x, pocket.y, pocket.z);
-          ds.x -= std::rint(ds.x);
-          ds.y -= std::rint(ds.y);
-          ds.z -= std::rint(ds.z);
-          if ((unitCell * ds).length() < pocket.w)
+          const double3 ds = position - double3(pocket.x, pocket.y, pocket.z);
+          if (shortestImage(unitCell * ds).length() < pocket.w)
           {
             blocked[static_cast<size_t>(i) + static_cast<size_t>(size.x) * (j + static_cast<size_t>(size.y) * k)] = true;
             break;
@@ -223,7 +276,11 @@ std::vector<float> SKComputeEnergyGrid::computeEnergyGridGPUImplementation(
   std::vector<float> outputData(numberOfGridPoints, 0.0f);
   if (numberOfAtoms == 0)
   {
+    // A cell with no atoms in it is a field of nought everywhere, with no surface in it unless a pocket is
+    // written onto it.
     outputData.resize(static_cast<size_t>(temp));
+    applyBlockingPockets(outputData, size, unitCell, blockingPockets, double(blockedEnergyPerAngstrom),
+                         double(overlapEnergy));
     return outputData;
   }
 
@@ -398,10 +455,15 @@ std::vector<float> SKComputeEnergyGrid::computeEnergyGridGPUImplementation(
   readbackBuffer(outBuf.Get(), outputData.data(), outputData.size() * sizeof(float),
                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   outputData.resize(static_cast<size_t>(temp));
-  // The kernel caps each atom batch at the overlap energy; with more than one batch the sum can
-  // exceed it, where the CPU implementation caps the total. Capped here so both agree.
+  // The atoms come a batch at a time and the field is their sum over all of the batches, so it is the sum
+  // that is held at the ceiling, once, when the last of them is in. Holding each batch down by itself made
+  // the field depend on which atoms happened to share a batch.
   for (float &value : outputData)
     value = std::min(value, float(overlapEnergy));
+  // The pockets the probe cannot reach, written onto the finished field: the ramp of a pocket, and no lower
+  // than the framework's own energy.
+  applyBlockingPockets(outputData, size, unitCell, blockingPockets, double(blockedEnergyPerAngstrom),
+                       double(overlapEnergy));
   return outputData;
 }
 
@@ -442,6 +504,7 @@ std::vector<float> SKComputeEnergyGrid::computeEnergyGridCPUImplementation(
   const double denomX = double(std::max(size.x - 1, 1));
   const double denomY = double(std::max(size.y - 1, 1));
   const double denomZ = double(std::max(size.z - 1, 1));
+  const SKShortestImage shortestImage(unitCell);
 
   const unsigned threadCount = std::max(1u, std::thread::hardware_concurrency());
   std::atomic<int> nextZ{0};
@@ -455,25 +518,13 @@ std::vector<float> SKComputeEnergyGrid::computeEnergyGridCPUImplementation(
       {
         double3 gridPosition = correction * double3(double(x) / denomX, double(y) / denomY, double(z) / denomZ);
 
-        // A blocked pocket is pore the probe is not allowed into, so the point counts as an overlap and no
-        // atom is summed into it. The energy ramps with the depth rather than being one flat overlap value,
-        // so that a level set can follow the sphere rather than the grid planes.
-        double nearestPocket = 1.0e10;
-        for (const double4 &pocket : blockingPockets)
-        {
-          double3 ds = double3(double(x) / denomX, double(y) / denomY, double(z) / denomZ)
-                       - double3(pocket.x, pocket.y, pocket.z);
-          ds.x -= std::rint(ds.x);
-          ds.y -= std::rint(ds.y);
-          ds.z -= std::rint(ds.z);
-          nearestPocket = std::min(nearestPocket, (unitCell * ds).length() - pocket.w);
-        }
-        if (nearestPocket < 0.0)
-        {
-          outputData[x + y * size.x + z * size.x * size.y] =
-              static_cast<float>(std::min(-nearestPocket * double(blockedEnergyPerAngstrom), double(overlapEnergy)));
-          continue;
-        }
+        // A blocked pocket is pore the probe is not allowed into. Its energy ramps with the depth rather
+        // than being one flat overlap value, so that a level set can follow the sphere rather than the grid
+        // planes, and it is no lower than what the framework makes of the point (below): the foot of the
+        // ramp inside a wall is not void. The nearest copy of the pocket is the nearest in angstrom.
+        const double nearestPocket = SKBlockingPocketDistance(
+            double3(double(x) / denomX, double(y) / denomY, double(z) / denomZ), unitCell, shortestImage,
+            blockingPockets);
 
         double value = 0.0;
         for (size_t i = 0; i < numberOfAtoms; i++)
@@ -484,6 +535,11 @@ std::vector<float> SKComputeEnergyGrid::computeEnergyGridCPUImplementation(
           double epsilon = 4.0 * sqrt(currentPotentialParameters.x * probeParameter.x);
           double sigma = 0.5 * (currentPotentialParameters.y + probeParameter.y);
 
+          // A pair with no strength has no energy and is left out, as on the device: its bracket overflows
+          // at a vanishing separation and nought times that is not a number.
+          if (epsilon == 0.0)
+            continue;
+
           for (int j = 0; j < totalNumberOfReplicas; j++)
           {
             double3 ds = gridPosition - position - replicaVector[j];
@@ -492,17 +548,24 @@ std::vector<float> SKComputeEnergyGrid::computeEnergyGridCPUImplementation(
             ds.z -= std::rint(ds.z);
             double3 dr = replicaCell * ds;
 
-            double rr = dr.x * dr.x + dr.y * dr.y + dr.z * dr.z;
+            // A grid point can lie on an atom's centre, where the pair energy has no value. Held off zero the
+            // separation gives an energy far above the ceiling, which is what the point is worth.
+            double rr = std::max(dr.x * dr.x + dr.y * dr.y + dr.z * dr.z, 1.0e-6);
             if (rr < 12.0 * 12.0)
             {
               double sigma2rr = sigma * sigma / rr;
               double rri3 = sigma2rr * sigma2rr * sigma2rr;
-              value += epsilon * (rri3 * (rri3 - 1.0));
+              // Each term is held down before it is added, so that none overflows to something a later
+              // addition would turn into a value that is not a number.
+              value += std::min(epsilon * (rri3 * (rri3 - 1.0)), double(overlapEnergy));
             }
           }
         }
 
-        outputData[x + y * size.x + z * size.x * size.y] = static_cast<float>(std::min(value, 10000000.0));
+        outputData[static_cast<size_t>(x) + static_cast<size_t>(size.x) * (static_cast<size_t>(y) +
+                   static_cast<size_t>(size.y) * static_cast<size_t>(z))] =
+            SKBlockedEnergy(static_cast<float>(std::min(value, double(overlapEnergy))), nearestPocket,
+                            double(blockedEnergyPerAngstrom), double(overlapEnergy));
       }
     }
   };
@@ -553,44 +616,16 @@ RWStructuredBuffer<float> outputEnergy : register(u0);
 static const float overlapEnergy = 10000000.0f;
 static const float blockedEnergyPerAngstrom = 1000.0f;
 
-// How far a grid point is, in angstrom, from the surface of the nearest blocking pocket: negative inside
-// one, and a large positive number when the structure has no pockets.
-//
-// A pocket is a sphere given as a fractional position of the unit cell with a radius in angstrom, and it is
-// a feature of the framework, so it repeats with the unit cell. The atoms are wrapped over the replica cell
-// instead, which is a whole number of unit cells wide, so the nearest image here has to be taken in
-// unit-cell coordinates: the grid position is scaled up out of the replica cell, wrapped, and scaled back to
-// measure the distance with the replica cell matrix the kernels already carry.
-float blockingPocketDistance(float3 gridpos)
-{
-  float nearest = 1.0e10f;
-  const float3 unitCellPosition = gridpos / replicaCorrection.xyz;
-  for (int i = 0; i < numberOfBlockingPockets; ++i)
-  {
-    float3 ds = unitCellPosition - blockingPockets[i].xyz;
-    ds -= round(ds);
-    float3 t = ds * replicaCorrection.xyz;
-    float3 dr = float3(dot(cella.xyz, t), dot(cellb.xyz, t), dot(cellc.xyz, t));
-    nearest = min(nearest, length(dr) - blockingPockets[i].w);
-  }
-  return nearest;
-}
-
+// The blocking pockets are not looked at here. A blocked point has the pocket's ramp and no less than the
+// energy the framework gives it, which is only known once every atom batch is in, so the host writes the
+// pockets onto the finished field (applyBlockingPockets); the pocket buffer and its count stay bound for the
+// layout of the root signature only.
 [numthreads(64, 1, 1)]
 void ComputeEnergyGrid(uint3 dtid : SV_DispatchThreadID)
 {
   uint igrid = dtid.x;
   float value = 0.0f;
   float4 gridpos = gridposition[igrid];
-
-  // The energy is assigned rather than accumulated, which keeps it the same value however many atom batches
-  // the caller runs over the same grid.
-  const float pocket = blockingPocketDistance(gridpos.xyz);
-  if (pocket < 0.0f)
-  {
-    outputEnergy[igrid] = min(-pocket * blockedEnergyPerAngstrom, overlapEnergy);
-    return;
-  }
 
   for (int j = 0; j < numberOfReplicas; ++j)
   {
@@ -606,16 +641,25 @@ void ComputeEnergyGrid(uint3 dtid : SV_DispatchThreadID)
       dr.w = 0.0f;
 
       float size = sigma[iatom];
-      float rr = dot(dr, dr);
-      if (rr < 12.0f * 12.0f)
+
+      // A grid point can lie on an atom's centre, where the pair energy has no value. Held off zero the
+      // separation gives an energy far above the ceiling, which is what the point is worth. A pair with no
+      // strength is skipped outright: its bracket overflows there and nought times that is not a number.
+      float rr = max(dot(dr, dr), 1.0e-6f);
+      if (rr < 12.0f * 12.0f && epsilon[iatom] != 0.0f)
       {
         float temp = size * size / rr;
         float rri3 = temp * temp * temp;
-        value += epsilon[iatom] * (rri3 * (rri3 - 1.0f));
+        // Each term is held down before it is added, so that none overflows to something a later addition
+        // would turn into a value that is not a number.
+        value += min(epsilon[iatom] * (rri3 * (rri3 - 1.0f)), overlapEnergy);
       }
     }
   }
 
-  outputEnergy[igrid] += min(value, overlapEnergy);
+  // The atoms come a batch at a time and the field is their sum over all of the batches, so it is the sum
+  // that is held at the ceiling, once, on the host when the last batch is in. Holding each batch down by
+  // itself made the field depend on which atoms happened to share a batch.
+  outputEnergy[igrid] += value;
 }
 )foo";

@@ -24,6 +24,8 @@
 #include "rkstring.h"
 #include <mathkit.h>
 #include <optional>
+#include <tuple>
+#include <vector>
 #include "skpointsymmetryset.h"
 #include "sktransformationmatrix.h"
 
@@ -38,15 +40,18 @@ public:
     double3x3 unitCell() const;
     double3x3 metricTensor();
     double volume();
-    static double3x3 findSmallestPrimitiveCell(std::vector<std::tuple<double3, int, double> > reducedAtoms, std::vector<std::tuple<double3, int, double> > atoms, double3x3 unitCell, bool allowPartialOccupancies, double symmetryPrecision);
-    static bool testTranslationalSymmetry(double3 translationVector, std::vector<std::tuple<double3, int, double>> atoms, double3x3 unitCell, bool allowPartialOccupancies, double precision);
-    static bool testSymmetry(double3 translationVector, SKRotationMatrix rotationMatrix, std::vector<std::tuple<double3, int, double>> atoms, double3x3 unitCell, bool allowPartialOccupancies, double precision);
-    static std::vector<double3> primitiveTranslationVectors(double3x3 unitCell, std::vector<std::tuple<double3, int, double>> reducedAtoms, std::vector<std::tuple<double3, int, double>> atoms, SKRotationMatrix rotationMatrix, bool allowPartialOccupancies, double symmetryPrecision);
+    static double3x3 findSmallestPrimitiveCell(const std::vector<std::tuple<double3, int, double> > &reducedAtoms, const std::vector<std::tuple<double3, int, double> > &atoms, double3x3 unitCell, bool allowPartialOccupancies, double symmetryPrecision);
+    static bool testTranslationalSymmetry(double3 translationVector, const std::vector<std::tuple<double3, int, double>> &atoms, double3x3 unitCell, bool allowPartialOccupancies, double precision);
+    static bool testSymmetry(double3 translationVector, SKRotationMatrix rotationMatrix, const std::vector<std::tuple<double3, int, double>> &atoms, double3x3 unitCell, bool allowPartialOccupancies, double precision);
+    // The translation of a symmetry operation averaged over all atoms (nothing when an atom's image has no atom
+    // of its type within the tolerance).
+    static std::optional<double3> refinedTranslation(double3 translationVector, SKRotationMatrix rotationMatrix, const std::vector<std::tuple<double3, int, double>> &atoms, double3x3 unitCell, bool allowPartialOccupancies, double tolerance);
+    static std::vector<double3> primitiveTranslationVectors(double3x3 unitCell, const std::vector<std::tuple<double3, int, double>> &reducedAtoms, const std::vector<std::tuple<double3, int, double>> &atoms, SKRotationMatrix rotationMatrix, bool allowPartialOccupancies, double symmetryPrecision);
     static std::optional<double3x3> computeDelaunayReducedCell(double3x3 unitCell, double symmetryPrecision);
     static std::optional<double3x3> computeDelaunayReducedCell2D(double3x3 unitCell, double symmetryPrecision);
     static SKPointSymmetrySet findLatticeSymmetry(double3x3 reducedLattice, double symmetryPrecision);
     static bool checkMetricSimilarity(double3x3 transformedMetricTensor, double3x3 metricTensor, double symmetryPrecision);
-    static std::vector<std::tuple<double3, int, double>> trim(std::vector<std::tuple<double3, int, double>> atoms, double3x3 from, double3x3 to, bool allowPartialOccupancies, double symmetryPrecision);
+    static std::vector<std::tuple<double3, int, double>> trim(const std::vector<std::tuple<double3, int, double>> &atoms, double3x3 from, double3x3 to, bool allowPartialOccupancies, double symmetryPrecision);
     std::optional<std::pair<SKSymmetryCell, SKTransformationMatrix >> computeReducedNiggliCellAndChangeOfBasisMatrix();
     static bool isOverlap(double3 a, double3 b, double3x3 lattice, double symmetryPrecision);
 
@@ -58,12 +63,13 @@ public:
     double gamma() const {return _gamma;}
 
 private:
-    double _a;
-    double _b;
-    double _c;
-    double _alpha;
-    double _beta;
-    double _gamma;
+    // a default cell is empty (zero lengths) with right angles, instead of carrying indeterminate values
+    double _a = 0.0;
+    double _b = 0.0;
+    double _c = 0.0;
+    double _alpha = 1.57079632679489661923;
+    double _beta = 1.57079632679489661923;
+    double _gamma = 1.57079632679489661923;
 
     static bool isSmallerThen(double x, double y);
     static bool isLargerThen(double x, double y);

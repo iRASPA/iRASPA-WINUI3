@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <mathkit.h>
+#include <skblockingpocket.h>
 #include "skdx12.h"
 
 /// The analytic field the well surface is extracted from, and the refinement that puts its vertices on the
@@ -84,6 +85,11 @@ private:
     size_t numberOfBlockingPockets = 0;
     double3 correction{1.0, 1.0, 1.0};
     double3x3 replicaCell;
+    // The unit cell the blocking pockets repeat with, the reduction of it that the nearest copy of a pocket
+    // is found in, and the pockets themselves as the kernels see them (rounded to single precision).
+    double3x3 unitCell;
+    SKShortestImage shortestImage;
+    std::vector<double4> hostBlockingPockets;
   };
 
   static FieldInputs prepareInputs(double2 probeParameter, const std::vector<double3> &positions,

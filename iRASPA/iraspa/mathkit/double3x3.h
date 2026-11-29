@@ -67,13 +67,25 @@ union double3x3
 
   static double3x3 identity();
 
-  double determinant(void);
-  double trace(void);
-  double3x3 const inverse();
+  /// cos and sin of a cell angle evaluated through the complementary angle, cos(a) = sin(pi/2 - a) and
+  /// sin(a) = cos(pi/2 - a). For a right angle the argument is exactly zero, so the results are exactly 0 and 1
+  /// (std::cos(pi/2) is 6.1e-17, not 0; 90 degrees converts to the same double as pi/2).
+  static double cosCellAngle(double angle);
+  static double sinCellAngle(double angle);
+
+  /// The cell matrix (lattice vectors as columns, a along x, b in the xy-plane) of the cell parameters, with
+  /// exact zeros for right angles: see 'cosCellAngle'. A matrix formed with std::cos(pi/2) carries off-diagonal
+  /// elements of about 1e-15, and a wrap through it ('cell * fract(inverse * r)') moves a coordinate by one ulp
+  /// on every application.
+  static double3x3 fromCellParameters(double a, double b, double c, double alpha, double beta, double gamma);
+
+  double determinant(void) const;
+  double trace(void) const;
+  double3x3 const inverse() const;
   static double3x3 const inverse(const double3x3& right);
   static double3x3 transpose(const double3x3& right);
   double3x3 const transpose(void) const;
-  double3x3 inversetranpose(void);
+  double3x3 inversetranpose(void) const;
   void solve_lambdas(double3 &res);
   void solve_angles_0( double3 &res, double3 lambdas );
   void solve_angles_1( double3 &res, double3 lambdas );
@@ -137,8 +149,9 @@ inline double3 operator*(const double3x3& a, const double3& b)
 inline double3x3 operator/(const double3x3& a, const double& b)
 {
   double3x3 r;
-  r.m11 = a.m11 / b; r.m12 = a.m12 / b; r.m13 = a.m13 / b;
-  r.m21 = a.m21 / b; r.m22 = a.m22 / b; r.m23 = a.m23 / b;
-  r.m31 = a.m31 / b; r.m32 = a.m32 / b; r.m33 = a.m33 / b;
+  double inv_b = 1.0 / b;
+  r.m11 = inv_b * a.m11; r.m12 = inv_b * a.m12; r.m13 = inv_b * a.m13;
+  r.m21 = inv_b * a.m21; r.m22 = inv_b * a.m22; r.m23 = inv_b * a.m23;
+  r.m31 = inv_b * a.m31; r.m32 = inv_b * a.m32; r.m33 = inv_b * a.m33;
   return r;
 }
