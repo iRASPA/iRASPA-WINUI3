@@ -184,7 +184,8 @@ namespace winrt::iRASPA_WinUI::implementation
         // atomGroupRow) get a wide field because the numeric columns are hidden.
         double NameWidthValue() const
         {
-            return IsGroup() ? 540.0 : 96.0;
+            // 16 px of the 96 px name column go to the colour dot in front of it.
+            return IsGroup() ? 540.0 : 80.0;
         }
 
         hstring IdText() const
@@ -209,6 +210,59 @@ namespace winrt::iRASPA_WinUI::implementation
         }
 
         void RaiseExpanderChanged() { Raise(L"ExpanderGlyph"); }
+
+        // --- colour dot (leaf atoms only) ---
+        // The resolved colour the renderer draws the atom in. A scheme colour is a
+        // dot inset 1.5 px with a faint outline (so white atoms stay visible); an
+        // override gets a ring in the primary text colour around a dot inset 3 px.
+
+        bool HasColorOverride() const
+        {
+            auto atom = Atom();
+            return atom && atom->hasColorOverride();
+        }
+
+        Visibility ColorDotVisibilityValue() const
+        {
+            return (IsGroup() || !Atom()) ? Visibility::Collapsed : Visibility::Visible;
+        }
+
+        Brush ColorDotBrushValue() const
+        {
+            auto atom = Atom();
+            const RKColor color = atom ? atom->color() : RKColor::fromRgb(0, 0, 0, 255);
+            return SolidColorBrush(DetailControls::ToUiColor(color));
+        }
+
+        Thickness ColorDotInsetValue() const
+        {
+            return ThicknessHelper::FromUniformLength(HasColorOverride() ? 3.0 : 1.5);
+        }
+
+        double ColorDotStrokeThicknessValue() const
+        {
+            return HasColorOverride() ? 0.0 : 0.5;
+        }
+
+        Visibility ColorRingVisibilityValue() const
+        {
+            return HasColorOverride() ? Visibility::Visible : Visibility::Collapsed;
+        }
+
+        hstring ColorDotTooltipText() const
+        {
+            return HasColorOverride() ? hstring(L"Custom atom color (click to change)")
+                                      : hstring(L"Atom color from the color scheme (click to change)");
+        }
+
+        void RaiseColorChanged()
+        {
+            Raise(L"ColorDotBrush");
+            Raise(L"ColorDotInset");
+            Raise(L"ColorDotStrokeThickness");
+            Raise(L"ColorRingVisibility");
+            Raise(L"ColorDotTooltip");
+        }
 
         // --- editable values ---
 
@@ -634,6 +688,63 @@ namespace winrt::iRASPA_WinUI::implementation
                         return box_value(s ? s->FieldsVisibilityValue() : Visibility::Visible);
                     });
             }
+            if (name == L"ColorDotVisibility")
+            {
+                return make<AtomItemProperty>(name, xaml_typename<Visibility>(),
+                    [self](IInspectable const& t) -> IInspectable
+                    {
+                        auto s = self(t);
+                        return box_value(s ? s->ColorDotVisibilityValue() : Visibility::Collapsed);
+                    });
+            }
+            if (name == L"ColorDotBrush")
+            {
+                return make<AtomItemProperty>(name, xaml_typename<Brush>(),
+                    [self](IInspectable const& t) -> IInspectable
+                    {
+                        auto s = self(t);
+                        if (!s)
+                            return nullptr;
+                        return s->ColorDotBrushValue();
+                    });
+            }
+            if (name == L"ColorDotInset")
+            {
+                return make<AtomItemProperty>(name, xaml_typename<Thickness>(),
+                    [self](IInspectable const& t) -> IInspectable
+                    {
+                        auto s = self(t);
+                        return box_value(s ? s->ColorDotInsetValue()
+                                           : ThicknessHelper::FromUniformLength(1.5));
+                    });
+            }
+            if (name == L"ColorDotStrokeThickness")
+            {
+                return make<AtomItemProperty>(name, xaml_typename<double>(),
+                    [self](IInspectable const& t) -> IInspectable
+                    {
+                        auto s = self(t);
+                        return box_value(s ? s->ColorDotStrokeThicknessValue() : 0.5);
+                    });
+            }
+            if (name == L"ColorRingVisibility")
+            {
+                return make<AtomItemProperty>(name, xaml_typename<Visibility>(),
+                    [self](IInspectable const& t) -> IInspectable
+                    {
+                        auto s = self(t);
+                        return box_value(s ? s->ColorRingVisibilityValue() : Visibility::Collapsed);
+                    });
+            }
+            if (name == L"ColorDotTooltip")
+            {
+                return make<AtomItemProperty>(name, xaml_typename<hstring>(),
+                    [self](IInspectable const& t) -> IInspectable
+                    {
+                        auto s = self(t);
+                        return box_value(s ? s->ColorDotTooltipText() : hstring{});
+                    });
+            }
             if (name == L"ExpanderGlyph")
             {
                 return make<AtomItemProperty>(name, xaml_typename<hstring>(),
@@ -659,7 +770,7 @@ namespace winrt::iRASPA_WinUI::implementation
                     [self](IInspectable const& t) -> IInspectable
                     {
                         auto s = self(t);
-                        return box_value(s ? s->NameWidthValue() : 96.0);
+                        return box_value(s ? s->NameWidthValue() : 80.0);
                     });
             }
             return nullptr;
@@ -757,6 +868,8 @@ namespace winrt::iRASPA_WinUI::implementation
             Structure,   // the frame's object is a Structure
             SpaceGroup,  // ... and edits its space group
             Selection,   // at least one atom is selected
+            Atoms,       // the rows acted on stand for at least one atom
+            ColorOverride, // ... and one of those atoms has its own colour
         };
 
         CommandGate GateOf(std::wstring const& command)
@@ -772,6 +885,10 @@ namespace winrt::iRASPA_WinUI::implementation
             if (command == L"copytomovie" || command == L"movetomovie" ||
                 command == L"scrollfirst" || command == L"scrolllast")
                 return CommandGate::Selection;
+            if (command == L"setatomcolor")
+                return CommandGate::Atoms;
+            if (command == L"resetatomcolor")
+                return CommandGate::ColorOverride;
             return CommandGate::Always;
         }
 
@@ -1034,6 +1151,44 @@ namespace winrt::iRASPA_WinUI::implementation
         }
     }
 
+    void AtomsDetailView::RefreshAtomColors()
+    {
+        if (!m_items)
+            return;
+        const uint32_t size = m_items.Size();
+        for (uint32_t i = 0; i < size; ++i)
+        {
+            if (auto item = m_items.GetAt(i).try_as<AtomFlatItem>(); item && !item->IsGroup())
+                item->RaiseColorChanged();
+        }
+    }
+
+    void AtomsDetailView::OnColorDotTapped(IInspectable const& sender, TappedRoutedEventArgs const& e)
+    {
+        // Neither the row selection nor the name field gets this click.
+        e.Handled(true);
+        if (!m_controller || !m_controller->IsSelectedProjectEditable() || !m_items)
+            return;
+        auto fe = sender.try_as<FrameworkElement>();
+        if (!fe)
+            return;
+        auto item = fe.DataContext().try_as<AtomFlatItem>();
+        if (!item || !item->m_node || item->IsGroup())
+            return;
+
+        // A dot on a selected row colours the selection, as the context menu
+        // does; a dot on any other row colours just that atom.
+        uint32_t rowIndex = 0;
+        const bool rowIsSelected = FindFlatItemIndex(m_items, item.get(), rowIndex) &&
+                                   List().IsSelected(static_cast<int32_t>(rowIndex));
+        std::vector<std::shared_ptr<SKAtomTreeNode>> nodes;
+        if (rowIsSelected)
+            nodes = ActedOnNodes();
+        else
+            nodes.push_back(item->m_node);
+        PickAtomColorAsync(std::move(nodes));
+    }
+
     void AtomsDetailView::RefreshNetCharge()
     {
         auto tree = m_controller ? m_controller->AtomTree(m_frame) : nullptr;
@@ -1090,6 +1245,7 @@ namespace winrt::iRASPA_WinUI::implementation
             com_ptr<AtomFlatItem> hitItem;
             bool onExpander = false;
             bool onField = false;
+            bool onColorDot = false;
             for (auto const& el : elements)
             {
                 auto fe = el.try_as<FrameworkElement>();
@@ -1098,6 +1254,8 @@ namespace winrt::iRASPA_WinUI::implementation
                 if (auto tb = fe.try_as<TextBlock>();
                     tb && unbox_value_or<hstring>(tb.Tag(), L"") == L"expander")
                     onExpander = true;
+                if (unbox_value_or<hstring>(fe.Tag(), L"") == L"colordot")
+                    onColorDot = true;
                 if (fe.try_as<TextBox>() || fe.try_as<Primitives::ToggleButton>() ||
                     fe.try_as<ComboBox>())
                     onField = true;
@@ -1134,8 +1292,9 @@ namespace winrt::iRASPA_WinUI::implementation
             }
 
             // Clicks inside an editable field are handled by the control itself;
-            // leave the selection and the drag state alone.
-            if (onField)
+            // leave the selection and the drag state alone. The colour dot opens
+            // its dialog on Tapped and leaves the selection alone too.
+            if (onField || onColorDot)
                 return;
 
             if (!e.GetCurrentPoint(list).Properties().IsLeftButtonPressed())
@@ -1481,6 +1640,15 @@ namespace winrt::iRASPA_WinUI::implementation
         bool hasSelection = false;
         if (auto tree = m_controller ? m_controller->AtomTree(m_frame) : nullptr)
             hasSelection = !tree->selectedTreeNodes().empty();
+        const auto actedOnAtoms = DocumentController::LeafAtomsOf(ActedOnNodes());
+        const bool isEditable = m_controller && m_controller->IsSelectedProjectEditable();
+        const bool hasAtoms = isEditable && !actedOnAtoms.empty();
+        const bool hasColorOverride = hasAtoms &&
+            std::any_of(actedOnAtoms.begin(), actedOnAtoms.end(),
+                        [](std::shared_ptr<SKAsymmetricAtom> const& atom)
+                        {
+                            return atom && atom->hasColorOverride();
+                        });
 
         ForEachMenuItem(m_rowMenu.Items(), [&](MenuFlyoutItem const& item)
         {
@@ -1489,6 +1657,8 @@ namespace winrt::iRASPA_WinUI::implementation
             case CommandGate::Structure:  item.IsEnabled(isStructure); break;
             case CommandGate::SpaceGroup: item.IsEnabled(isSpaceGroupEditor); break;
             case CommandGate::Selection:  item.IsEnabled(hasSelection); break;
+            case CommandGate::Atoms:      item.IsEnabled(hasAtoms); break;
+            case CommandGate::ColorOverride: item.IsEnabled(hasColorOverride); break;
             case CommandGate::Always:     item.IsEnabled(true); break;
             }
         });
@@ -1539,6 +1709,10 @@ namespace winrt::iRASPA_WinUI::implementation
             m_controller->SetAtomVisibilityFromSelection(m_frame, true);
         else if (command == L"visibilityinvert")
             m_controller->SetAtomVisibilityFromSelection(m_frame, false);
+        else if (command == L"setatomcolor")
+            PickAtomColorAsync(ActedOnNodes());
+        else if (command == L"resetatomcolor")
+            m_controller->SetAtomColorOverride(m_frame, ActedOnNodes(), std::nullopt);
         else if (command == L"scrolltop")
             ScrollTo(0);
         else if (command == L"scrollbottom")
@@ -1557,6 +1731,61 @@ namespace winrt::iRASPA_WinUI::implementation
             m_controller->ExportAtoms(m_frame, Format::XYZ);
         else if (command == L"exportposcar")
             m_controller->ExportAtoms(m_frame, Format::POSCAR);
+    }
+
+    winrt::fire_and_forget AtomsDetailView::PickAtomColorAsync(
+        std::vector<std::shared_ptr<SKAtomTreeNode>> nodes)
+    {
+        auto weak_this = get_weak();
+        if (!m_controller)
+            co_return;
+
+        // The nodes and the frame are taken now: the selection may move on while
+        // the dialog is up, and the colour is meant for what was acted on.
+        const std::weak_ptr<iRASPAObject> frameRef = m_frame;
+        const auto atoms = DocumentController::LeafAtomsOf(nodes);
+        if (atoms.empty())
+        {
+            m_controller->Log(L"Select an atom to color");
+            co_return;
+        }
+
+        auto dlg = ContentDialog();
+        dlg.XamlRoot(XamlRoot());
+        dlg.Title(box_value(L"Atom color"));
+        dlg.PrimaryButtonText(L"OK");
+        dlg.CloseButtonText(L"Cancel");
+        dlg.DefaultButton(ContentDialogButton::Primary);
+
+        auto picker = ColorPicker();
+        picker.Color(DetailControls::ToUiColor(atoms.front()->color()));
+        picker.IsAlphaEnabled(false);
+        picker.IsMoreButtonVisible(true);
+        picker.IsColorSliderVisible(true);
+        picker.IsColorChannelTextInputVisible(true);
+        picker.IsHexInputVisible(true);
+        dlg.Content(picker);
+
+        // Only one ContentDialog may be open at a time; a second one makes
+        // ShowAsync throw, and an exception leaving a fire_and_forget terminates
+        // the process.
+        ContentDialogResult result = ContentDialogResult::None;
+        try
+        {
+            result = co_await dlg.ShowAsync();
+        }
+        catch (hresult_error const&)
+        {
+            co_return;
+        }
+        if (result != ContentDialogResult::Primary)
+            co_return;
+
+        auto self = weak_this.get();
+        if (!self || !self->m_controller)
+            co_return;
+        self->m_controller->SetAtomColorOverride(frameRef, nodes,
+                                                 DetailControls::FromUiColor(picker.Color()));
     }
 
     void AtomsDetailView::ScrollTo(int mode)

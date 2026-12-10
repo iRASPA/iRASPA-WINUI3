@@ -102,7 +102,27 @@
                         <TextBlock Tag="expander" Text="{Binding ExpanderGlyph}" Width="16"
                                    FontFamily="Consolas" FontSize="14" VerticalAlignment="Center"
                                    TextAlignment="Center"/>
-                        <!-- 96 for atoms (50% over 64); groups use a wide NameWidth. -->
+                        <!-- The atom's colour, taken out of the name column (leaf
+                             names are 80 wide, so dot + gap + name still fill 96).
+                             A scheme colour is a dot inset 1.5 with a faint outline;
+                             an override is a ring in the text colour around a dot
+                             inset 3. Groups have no dot. Tapping opens the atom
+                             colour dialog; the press handler leaves the selection
+                             alone for anything tagged colordot. -->
+                        <Grid Tag="colordot" Width="12" Height="12" Margin="0,0,4,0"
+                              VerticalAlignment="Center" Background="Transparent"
+                              Visibility="{Binding ColorDotVisibility}"
+                              ToolTipService.ToolTip="{Binding ColorDotTooltip}"
+                              Tapped="OnColorDotTapped">
+                            <Ellipse Width="12" Height="12" StrokeThickness="1.5"
+                                     Stroke="{ThemeResource TextFillColorPrimaryBrush}"
+                                     Visibility="{Binding ColorRingVisibility}"/>
+                            <Ellipse Margin="{Binding ColorDotInset}"
+                                     Fill="{Binding ColorDotBrush}"
+                                     Stroke="{ThemeResource ControlStrokeColorDefaultBrush}"
+                                     StrokeThickness="{Binding ColorDotStrokeThickness}"/>
+                        </Grid>
+                        <!-- 80 for atoms (the dot takes 16 of the 96 column); groups use a wide NameWidth. -->
                         <TextBox Text="{Binding Name, Mode=TwoWay}" Width="{Binding NameWidth}"
                                  FontFamily="Consolas" FontSize="14" MinWidth="0" MinHeight="0"
                                  Padding="4,2,4,3"/>
@@ -195,6 +215,10 @@
                 <MenuFlyoutItem Text="Match selection" Tag="visibilitymatch"/>
                 <MenuFlyoutItem Text="Invert" Tag="visibilityinvert"/>
             </MenuFlyoutSubItem>
+            <MenuFlyoutSubItem Text="Color">
+                <MenuFlyoutItem Text="Set Color of Selected Atoms&#x2026;" Tag="setatomcolor"/>
+                <MenuFlyoutItem Text="Reset to Scheme Color" Tag="resetatomcolor"/>
+            </MenuFlyoutSubItem>
             <MenuFlyoutSubItem Text="Scroll To">
                 <MenuFlyoutItem Text="Top" Tag="scrolltop"/>
                 <MenuFlyoutItem Text="Bottom" Tag="scrollbottom"/>
@@ -223,7 +247,9 @@
                 <TextBlock Text="vis" Width="48" Style="{StaticResource ColumnHeaderStyle}"/>
                 <StackPanel Orientation="Horizontal" Spacing="0" Width="112">
                     <TextBlock Width="16" Style="{StaticResource ColumnHeaderStyle}"/>
-                    <TextBlock Text="name" Width="96" Style="{StaticResource InsetColumnHeaderStyle}"/>
+                    <!-- Over the colour dot of the atom rows. -->
+                    <TextBlock Width="16" Style="{StaticResource ColumnHeaderStyle}"/>
+                    <TextBlock Text="name" Width="80" Style="{StaticResource InsetColumnHeaderStyle}"/>
                 </StackPanel>
                 <TextBlock Text="atom id." Width="64" Style="{StaticResource ColumnHeaderStyle}"/>
                 <TextBlock Text="el" Width="36" Style="{StaticResource InsetColumnHeaderStyle}"/>

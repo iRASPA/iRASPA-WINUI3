@@ -26,6 +26,7 @@
 #include <unordered_set>
 #include <mathkit.h>
 #include <type_traits>
+#include <optional>
 #include <foundationkit.h>
 #include "skbond.h"
 #include "skatomcopy.h"
@@ -76,6 +77,12 @@ public:
 
     RKColor color() {return _color;}
     void setColor(RKColor color) {_color = color;}
+    // optional user-set color that takes precedence over the document color set
+    std::optional<RKColor> colorOverride() const {return _colorOverride;}
+    void setColorOverride(std::optional<RKColor> color) {_colorOverride = color;}
+    bool hasColorOverride() const {return _colorOverride.has_value();}
+    // assign a color resolved from a color set; the override (if any) takes precedence
+    void setSchemeColor(RKColor color) {_color = _colorOverride.value_or(color);}
     double drawRadius() {return _drawRadius;}
     void setDrawRadius(double radius) {_drawRadius = radius;}
 
@@ -129,7 +136,7 @@ public:
     std::vector<std::shared_ptr<SKAtomCopy>>& copies()  {return _copies;}
     void setCopies(std::vector<std::shared_ptr<SKAtomCopy>> copies) {_copies = copies;}
 private:
-    int64_t _versionNumber{2};
+    int64_t _versionNumber{3};
     int64_t _asymmetricIndex = 0;
     RKString _displayName = RKString("Default");
     double3 _position = double3(0,0,0);
@@ -138,6 +145,7 @@ private:
     RKString _uniqueForceFieldName;
     int64_t _elementIdentifier = 0;
     RKColor _color = RKColor::fromRgb(0,255,0,255);
+    std::optional<RKColor> _colorOverride = std::nullopt;
     double _drawRadius = 1.0;
     double _bondDistanceCriteria = 1.0;
     double2 _potentialParameters = double2(0.0,0.0);

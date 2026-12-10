@@ -4,6 +4,7 @@
 #include "movie.h"
 #include "object.h"
 #include "projectstructure.h"
+#include "rkcolor.h"
 #include "projecttreecontroller.h"
 #include "projecttreenode.h"
 #include "scene.h"
@@ -25,6 +26,7 @@
 
 class AtomStructureEditor;
 class iRASPAObject;
+class SKAsymmetricAtom;
 class SKAsymmetricBond;
 class SKAtomTreeController;
 class SKAtomTreeNode;
@@ -168,6 +170,9 @@ struct AtomsPanePresenter
     virtual void RefreshField(std::shared_ptr<SKAtomTreeNode> const& node, AtomField field) = 0;
     virtual void ReloadRowSelection() = 0;
     virtual void RefreshNetCharge() = 0;
+    // The atoms' resolved colours changed (an override, its undo, or the colour
+    // scheme): every row re-reads its colour dot.
+    virtual void RefreshAtomColors() = 0;
 };
 
 // What the document layer needs from the Bonds tab. Recomputing the bonds
@@ -229,6 +234,8 @@ public:
     // colors and radii from, so they all re-read both before the renderer
     // reloads. Not undoable, as in Cocoa.
     void ReapplyForceFieldAndColors() const;
+    // Tell the Atoms tab the atoms' colours changed, so the colour dots follow.
+    void RefreshAtomColors() const;
 
     // Cocoa addForceFieldSet: / addColorSet:, behind the editable combos of the
     // Elements tab. A name that is already one of the document's sets selects
@@ -682,6 +689,25 @@ public:
     void AtomSelectionToNewMovie(std::weak_ptr<iRASPAObject> frameRef, bool move);
     // Cocoa Visibility > Match selection / Invert.
     void SetAtomVisibilityFromSelection(std::weak_ptr<iRASPAObject> frameRef, bool matchSelection);
+
+    // Per-atom colour override (Set Color of Selected Atoms / Reset to Scheme
+    // Color). An atom's override wins over the document colour set; a null colour
+    // clears it so the atom takes its colour from the colour set again. A group
+    // stands for the atoms below it.
+    using AtomColorOverrides =
+        std::vector<std::pair<std::shared_ptr<SKAsymmetricAtom>, std::optional<RKColor>>>;
+    void SetAtomColorOverride(std::weak_ptr<iRASPAObject> frameRef,
+                              std::vector<std::shared_ptr<SKAtomTreeNode>> const& nodes,
+                              std::optional<RKColor> const& color);
+    // Self-inverse: writes the overrides, registers the ones they replace as the
+    // undo, then re-resolves the colours from the colour set and reloads.
+    void RestoreAtomColorOverrides(std::weak_ptr<iRASPAObject> frameRef,
+                                   AtomColorOverrides const& overrides,
+                                   std::wstring const& actionName);
+    // The leaf atoms the nodes stand for (a group for every atom below it), each
+    // once, in order.
+    static std::vector<std::shared_ptr<SKAsymmetricAtom>> LeafAtomsOf(
+        std::vector<std::shared_ptr<SKAtomTreeNode>> const& nodes);
 
     // Cocoa's four whole-structure commands, each of which hands back a
     // replacement structure the frame's object is swapped for.

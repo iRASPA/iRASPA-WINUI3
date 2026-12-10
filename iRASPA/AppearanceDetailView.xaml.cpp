@@ -959,6 +959,7 @@ namespace winrt::iRASPA_WinUI::implementation
             {
                 m_controller->Log(L"Style change failed");
             }
+            m_controller->RefreshAtomColors();
             DispatcherQueue().TryEnqueue([this]() { Reload(); });
         });
         BindCombo(AtomColorScheme(), [this](int index, hstring const&)
@@ -974,6 +975,7 @@ namespace winrt::iRASPA_WinUI::implementation
             {
                 editor->setRepresentationColorSchemeIdentifier(name, colorSets);
             });
+            m_controller->RefreshAtomColors();
         });
         BindCombo(AtomColorOrder(), [this](int index, hstring const&)
         {

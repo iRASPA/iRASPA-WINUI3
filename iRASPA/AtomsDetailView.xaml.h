@@ -31,6 +31,7 @@ namespace winrt::iRASPA_WinUI::implementation
         void RefreshField(std::shared_ptr<SKAtomTreeNode> const& node, AtomField field) override;
         void ReloadRowSelection() override;
         void RefreshNetCharge() override;
+        void RefreshAtomColors() override;
 
         // A row reports what the user typed here rather than writing it itself,
         // so the mutation, its undo registration and the refresh it needs all
@@ -93,6 +94,10 @@ namespace winrt::iRASPA_WinUI::implementation
         void OnBinaryCheckDataContextChanged(
             winrt::Microsoft::UI::Xaml::FrameworkElement const& sender,
             winrt::Microsoft::UI::Xaml::DataContextChangedEventArgs const& e);
+        // The colour dot in front of an atom's name opens the atom colour dialog,
+        // for the selection when the row is part of it, otherwise for that row.
+        void OnColorDotTapped(winrt::Windows::Foundation::IInspectable const& sender,
+                              winrt::Microsoft::UI::Xaml::Input::TappedRoutedEventArgs const& e);
         void OnListDragOver(winrt::Windows::Foundation::IInspectable const& sender,
                             winrt::Microsoft::UI::Xaml::DragEventArgs const& e);
         void OnListDrop(winrt::Windows::Foundation::IInspectable const& sender,
@@ -111,6 +116,9 @@ namespace winrt::iRASPA_WinUI::implementation
         // dispatched and gated here.
         void RunRowCommand(std::wstring const& command);
         void ScrollTo(int mode); // 0=top, 1=bottom, 2=first selected, 3=last selected
+        // Set Color of Selected Atoms: a ColorPicker in a dialog, starting from the
+        // colour of the first atom of the nodes; OK writes the override on all of them.
+        winrt::fire_and_forget PickAtomColorAsync(std::vector<std::shared_ptr<SKAtomTreeNode>> nodes);
 
         // Rows the current filter yields, and the row edits go through.
         void Populate();

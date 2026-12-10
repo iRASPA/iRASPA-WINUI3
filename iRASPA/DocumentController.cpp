@@ -85,6 +85,7 @@ void DocumentController::ReapplyForceFieldAndColors() const
                 }
             }
         }
+        RefreshAtomColors();
         ReloadRenderer();
     }
     catch (...)

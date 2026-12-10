@@ -46,7 +46,7 @@ VASPDensityVolume::VASPDensityVolume(std::shared_ptr<SKStructure> frame): Struct
       }
       if(const RKColor* color = colorSet[chemicalElement])
       {
-        atom->setColor(*color);
+        atom->setSchemeColor(*color);
       }
       atom->setDrawRadius(drawRadius(atom->elementIdentifier()));
     }

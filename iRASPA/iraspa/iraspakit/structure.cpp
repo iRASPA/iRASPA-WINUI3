@@ -1386,6 +1386,13 @@ void Structure::setRepresentationColorSchemeIdentifier(const RKString colorSchem
     {
       if(std::shared_ptr<SKAsymmetricAtom> atom = node->representedObject())
       {
+        // a per-atom color override takes precedence over the color set
+        if(std::optional<RKColor> colorOverride = atom->colorOverride())
+        {
+          atom->setColor(*colorOverride);
+          continue;
+        }
+
         switch(_atomColorSchemeOrder)
         {
         case SKColorSet::ColorSchemeOrder::elementOnly:
@@ -1394,8 +1401,10 @@ void Structure::setRepresentationColorSchemeIdentifier(const RKString colorSchem
           const RKColor* color = (*colorSet)[chemicalElement];
           if(color)
           {
-            atom->setColor(*color);
+            atom->setSchemeColor(*color);
+            break;
           }
+          atom->setSchemeColor(RKColor::fromRgb(0,0,0,255));
           break;
         }
         case SKColorSet::ColorSchemeOrder::forceFieldFirst:
@@ -1403,17 +1412,17 @@ void Structure::setRepresentationColorSchemeIdentifier(const RKString colorSchem
           const RKColor* color = (*colorSet)[atom->uniqueForceFieldName()];
           if(color)
           {
-            atom->setColor(*color);
+            atom->setSchemeColor(*color);
             break;
           }
           RKString chemicalElement = PredefinedElements::predefinedElements[atom->elementIdentifier()]._chemicalSymbol;
           const RKColor* color2 = (*colorSet)[chemicalElement];
           if(color2)
           {
-            atom->setColor(*color2);
+            atom->setSchemeColor(*color2);
             break;
           }
-          atom->setColor(RKColor::fromRgb(0,0,0,255));
+          atom->setSchemeColor(RKColor::fromRgb(0,0,0,255));
           break;
         }
         case SKColorSet::ColorSchemeOrder::forceFieldOnly:
@@ -1421,10 +1430,10 @@ void Structure::setRepresentationColorSchemeIdentifier(const RKString colorSchem
           const RKColor* color = (*colorSet)[atom->uniqueForceFieldName()];
           if(color)
           {
-            atom->setColor(*color);
+            atom->setSchemeColor(*color);
             break;
           }
-          atom->setColor(RKColor::fromRgb(0,0,0,255));
+          atom->setSchemeColor(RKColor::fromRgb(0,0,0,255));
           break;
         }
         default:

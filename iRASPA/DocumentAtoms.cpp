@@ -761,6 +761,106 @@ void DocumentController::SetAtomVisibilityFromSelection(std::weak_ptr<iRASPAObje
         m_host->RefreshInspector();
 }
 
+std::vector<std::shared_ptr<SKAsymmetricAtom>> DocumentController::LeafAtomsOf(
+    std::vector<std::shared_ptr<SKAtomTreeNode>> const& nodes)
+{
+    std::vector<std::shared_ptr<SKAsymmetricAtom>> atoms;
+    std::set<std::shared_ptr<SKAsymmetricAtom>> seen;
+    auto addLeaf = [&](std::shared_ptr<SKAtomTreeNode> const& leaf)
+    {
+        if (!leaf)
+            return;
+        if (auto atom = leaf->representedObject(); atom && seen.insert(atom).second)
+            atoms.push_back(atom);
+    };
+    for (auto const& node : nodes)
+    {
+        if (!node)
+            continue;
+        if (node->isGroup())
+        {
+            for (auto const& leaf : node->descendantLeafNodes())
+                addLeaf(leaf);
+        }
+        else
+        {
+            addLeaf(node);
+        }
+    }
+    return atoms;
+}
+
+void DocumentController::RefreshAtomColors() const
+{
+    if (m_atomsPane)
+        m_atomsPane->RefreshAtomColors();
+}
+
+void DocumentController::SetAtomColorOverride(std::weak_ptr<iRASPAObject> frameRef,
+                                              std::vector<std::shared_ptr<SKAtomTreeNode>> const& nodes,
+                                              std::optional<RKColor> const& color)
+{
+    // Gallery and cloud projects are read-only.
+    if (!IsSelectedProjectEditable())
+        return;
+
+    auto atoms = LeafAtomsOf(nodes);
+    if (atoms.empty())
+    {
+        Log(L"Select an atom to color");
+        return;
+    }
+
+    AtomColorOverrides overrides;
+    overrides.reserve(atoms.size());
+    for (auto const& atom : atoms)
+        overrides.emplace_back(atom, color);
+    RestoreAtomColorOverrides(frameRef, overrides,
+                              color ? std::wstring(L"Change Atom Color")
+                                    : std::wstring(L"Reset Atom Color"));
+}
+
+void DocumentController::RestoreAtomColorOverrides(std::weak_ptr<iRASPAObject> frameRef,
+                                                   AtomColorOverrides const& overrides,
+                                                   std::wstring const& actionName)
+{
+    auto frame = frameRef.lock();
+    if (!frame || overrides.empty())
+        return;
+
+    // The overrides being replaced, so the undo puts them back (and its own undo,
+    // the redo, puts these back again).
+    AtomColorOverrides previous;
+    previous.reserve(overrides.size());
+    for (auto const& entry : overrides)
+    {
+        if (entry.first)
+            previous.emplace_back(entry.first, entry.first->colorOverride());
+    }
+    RegisterUndo(ObjectUndoStack(), actionName,
+                 [this, frameRef, previous, actionName]()
+                 {
+                     RestoreAtomColorOverrides(frameRef, previous, actionName);
+                 });
+
+    for (auto const& entry : overrides)
+    {
+        if (!entry.first)
+            continue;
+        entry.first->setColorOverride(entry.second);
+        if (entry.second)
+            entry.first->setColor(*entry.second);
+    }
+
+    // Re-resolve every atom's colour: an override wins, the others (including the
+    // atoms whose override was just cleared) take theirs from the colour set.
+    if (auto structure = std::dynamic_pointer_cast<Structure>(frame->object()); structure && m_document)
+        structure->setRepresentationColorSchemeIdentifier(structure->atomColorSchemeIdentifier(),
+                                                          m_document->colorSets());
+    RefreshAtomColors();
+    ReloadRenderer();
+}
+
 // Whether the operation applies is the structure's own answer: the four builders are declared on
 // Structure and hand back nothing for a type they do not fit, which ApplyReplacedAtomStructure
 // reports. Which of them the atom context menu offers is settled separately, the way Cocoa's
